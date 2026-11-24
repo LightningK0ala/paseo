@@ -128,6 +128,16 @@
               },
               "additionalProperties": false
             },
+            "push": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "description": "false turns Expo push notifications off: device tokens are not stored and nothing is sent to Expo. Defaults to true.",
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
             "serviceProxy": {
               "type": "object",
               "properties": {

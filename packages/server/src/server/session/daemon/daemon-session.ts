@@ -18,6 +18,8 @@ export interface DaemonRuntimeConfig {
   worktreesRoot?: string;
   appBaseUrl?: string;
   desktopManaged?: boolean;
+  /** Push delivery and token storage; false turns Expo push off entirely. Defaults to true. */
+  pushEnabled?: boolean;
   getRelayConfig(): {
     enabled: boolean;
     endpoint: string;

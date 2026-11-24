@@ -404,6 +404,11 @@ function resolveWebUiConfig(
   };
 }
 
+// Push stays on unless config.json or PASEO_PUSH_ENABLED turns it off.
+function resolvePushEnabled(env: NodeJS.ProcessEnv, persisted: PersistedConfig): boolean {
+  return parseBooleanEnv(env.PASEO_PUSH_ENABLED) ?? persisted.daemon?.push?.enabled ?? true;
+}
+
 function resolveVoiceLlmConfig(
   env: NodeJS.ProcessEnv,
   persisted: ReturnType<typeof loadPersistedConfig>,
@@ -639,6 +644,7 @@ export function resolveConfigFromPersisted(
     relayPublicEndpoint: relay.publicEndpoint,
     relayUseTls: relay.useTls,
     relayPublicUseTls: relay.publicUseTls,
+    pushEnabled: resolvePushEnabled(env, persisted),
     serviceProxy,
     webUi,
     appBaseUrl,
@@ -698,6 +704,7 @@ function resolveDaemonOverrideControlledPaths(
   return [
     ...resolveCoreDaemonOverridePaths(env, cli),
     ...resolveRelayOverridePaths(env, cli),
+    ...(parseBooleanEnv(env.PASEO_PUSH_ENABLED) !== undefined ? ["daemon.push.enabled"] : []),
     ...resolveServiceAndWebUiOverridePaths(env, cli),
   ];
 }

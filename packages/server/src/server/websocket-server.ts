@@ -63,7 +63,7 @@ import { createPluginClientId, isPluginClientId } from "./plugins/plugin-session
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { deriveProjectSlug } from "./workspace-git-metadata.js";
 import {
-  createPushNotifications,
+  createDaemonPushNotifications,
   type PushNotifications,
   type PushNotificationSender,
 } from "./push/index.js";
@@ -761,12 +761,14 @@ export class VoiceAssistantWebSocketServer {
       unsubscribeChange();
     };
 
-    const pushLogger = this.logger.child({ module: "push" });
-    this.pushNotifications = createPushNotifications({
-      logger: pushLogger,
+    const push = createDaemonPushNotifications({
+      logger: this.logger.child({ module: "push" }),
       filePath: join(paseoHome, "push-tokens.json"),
+      enabled: daemonRuntimeConfig?.pushEnabled,
+      sender: pushNotificationSender,
     });
-    this.pushNotificationSender = pushNotificationSender ?? this.pushNotifications;
+    this.pushNotifications = push.notifications;
+    this.pushNotificationSender = push.sender;
 
     this.agentManager.setAgentAttentionCallback((params) => {
       void this.broadcastAgentAttention(params).catch((err) => {

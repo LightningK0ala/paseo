@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type pino from "pino";
 import { afterEach, describe, expect, test } from "vitest";
 
-import { createPushNotifications } from "./index.js";
+import { createDaemonPushNotifications, createPushNotifications } from "./index.js";
 
 function createLogger(): pino.Logger {
   const logger = {
@@ -64,4 +64,63 @@ describe("push notifications", () => {
 
     expect(deliveries).toEqual([]);
   });
+
+  test("with push turned off, tokens are not stored and nothing is delivered", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-notifications-"));
+    homes.push(home);
+    const filePath = path.join(home, "push-tokens.json");
+    const deliveries: string[][] = [];
+
+    pushNotificationsFor(filePath, true, deliveries).renew("ExponentPushToken[stored-device]");
+    const storedBefore = readFileSync(filePath, "utf8");
+
+    const disabled = pushNotificationsFor(filePath, false, deliveries);
+    disabled.renew("ExponentPushToken[new-device]");
+    await disabled.send({ title: "Agent finished", body: "Done" });
+
+    expect(deliveries).toEqual([]);
+    expect(readFileSync(filePath, "utf8")).toBe(storedBefore);
+  });
+
+  test("with push turned off, a first registration does not create the token file", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-notifications-"));
+    homes.push(home);
+    const filePath = path.join(home, "push-tokens.json");
+
+    pushNotificationsFor(filePath, false, []).renew("ExponentPushToken[new-device]");
+
+    expect(existsSync(filePath)).toBe(false);
+  });
+
+  test("with push turned off, an injected sender is not used either", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-notifications-"));
+    homes.push(home);
+    const sent: string[] = [];
+    const push = createDaemonPushNotifications({
+      logger: createLogger(),
+      filePath: path.join(home, "push-tokens.json"),
+      enabled: false,
+      sender: {
+        send: async (payload) => {
+          sent.push(payload.title);
+        },
+      },
+    });
+
+    await push.sender.send({ title: "Agent finished", body: "Done" });
+
+    expect(sent).toEqual([]);
+  });
 });
+
+function pushNotificationsFor(filePath: string, enabled: boolean, deliveries: string[][]) {
+  return createPushNotifications({
+    logger: createLogger(),
+    filePath,
+    enabled,
+    now: () => Date.parse("2026-08-10T00:00:00.000Z"),
+    deliver: async (tokens) => {
+      deliveries.push(tokens);
+    },
+  });
+}
