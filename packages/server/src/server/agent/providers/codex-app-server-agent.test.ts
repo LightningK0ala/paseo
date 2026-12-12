@@ -336,6 +336,93 @@ describe("Codex active-turn steering admission", () => {
     appServer.assertNoErrors();
   });
 
+  test("switching to Full Access mid-turn approves pending and later escalations until switched away", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session } = await startPublicSteeringSession(appServer);
+    const requested: AgentPermissionRequest[] = [];
+    session.subscribe((event) => {
+      if (event.type === "permission_requested") requested.push(event.request);
+    });
+
+    const commandPermission = waitForNextPermission(session);
+    appServer.requestCommandApproval({
+      itemId: "command-1",
+      threadId: "thread-1",
+      turnId: "native-A",
+      command: "gh api user",
+      cwd: "/workspace/project",
+      reason: "Needs network",
+    });
+    await commandPermission;
+    const filePermission = waitForNextPermission(session);
+    appServer.requestFileChangeApproval({
+      itemId: "file-1",
+      threadId: "thread-1",
+      turnId: "native-A",
+      reason: "Write outside the workspace",
+    });
+    await filePermission;
+    const questionPermission = waitForNextPermission(session);
+    appServer.requestUserInput({
+      itemId: "question-1",
+      threadId: "thread-1",
+      turnId: "native-A",
+      questions: [
+        { id: "choice", header: "Choice", question: "Which?", options: [{ label: "A" }] },
+      ],
+    });
+    await questionPermission;
+
+    await expect(session.setMode("full-access")).resolves.toEqual({
+      type: "info",
+      message: "Full Access: approval prompts in this turn are approved automatically",
+    });
+    await expect(appServer.waitForApprovalDecision("command-1")).resolves.toEqual({
+      decision: "accept",
+    });
+    await expect(appServer.waitForApprovalDecision("file-1")).resolves.toEqual({
+      decision: "accept",
+    });
+    // Questions are for the user, not escalations; they stay open.
+    expect(session.getPendingPermissions().map((request) => request.id)).toEqual([
+      "permission-question-1",
+    ]);
+
+    appServer.requestCommandApproval({
+      itemId: "command-2",
+      threadId: "thread-1",
+      turnId: "native-A",
+      command: "gh api repos",
+      cwd: "/workspace/project",
+      reason: "Needs network",
+    });
+    await expect(appServer.waitForApprovalDecision("command-2")).resolves.toEqual({
+      decision: "accept",
+    });
+    expect(requested).toHaveLength(3);
+
+    await expect(session.setMode("auto")).resolves.toEqual({
+      type: "warning",
+      message: "Permission mode applies next turn",
+    });
+    const laterPermission = waitForNextPermission(session);
+    appServer.requestCommandApproval({
+      itemId: "command-3",
+      threadId: "thread-1",
+      turnId: "native-A",
+      command: "gh api orgs",
+      cwd: "/workspace/project",
+      reason: "Needs network",
+    });
+    await laterPermission;
+    expect(requested.map((request) => request.id).at(-1)).toBe("permission-command-3");
+
+    await session.respondToPermission("permission-command-3", { behavior: "deny" });
+    await session.respondToPermission("permission-question-1", { behavior: "deny" });
+    await session.close();
+    appServer.assertNoErrors();
+  });
+
   test("does not steer B when A completes while command resolution is pending", async () => {
     const commandResolution = deferred<{ commandName: string } | null>();
     const resolverEntered = deferred<void>();
@@ -1002,7 +1089,7 @@ describe("Codex app-server provider", () => {
   test("setMode and setThinkingOption return a next-turn notice while a turn is active", async () => {
     const session = createSession({ modeId: "auto", thinkingOptionId: "medium" });
 
-    await expect(session.setMode("full-access")).resolves.toEqual({
+    await expect(session.setMode("read-only")).resolves.toEqual({
       type: "warning",
       message: "Permission mode applies next turn",
     });
