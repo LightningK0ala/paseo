@@ -107,6 +107,7 @@ import {
 } from "./diagnostic-utils.js";
 import { appendOrReplaceGrowingAssistantMessage, runProviderTurn } from "./provider-runner.js";
 import {
+  FULL_ACCESS_APPROVES_CURRENT_TURN_NOTICE,
   MODE_APPLIES_NEXT_TURN_NOTICE,
   THINKING_APPLIES_NEXT_TURN_NOTICE,
 } from "../provider-notices.js";
@@ -4628,8 +4629,28 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.hasWorkflowModeOverride = true;
     this.config.modeId = modeId;
     this.cachedRuntimeInfo = null;
-    if (this.activeForegroundTurnId) {
-      return MODE_APPLIES_NEXT_TURN_NOTICE;
+    if (!this.activeForegroundTurnId) {
+      return;
+    }
+    // Codex fixes approvalPolicy and sandbox at turn start, so the running turn keeps
+    // asking. For Full Access, answer those asks ourselves until the mode changes again.
+    if (this.autoApprovesEscalations()) {
+      await this.approvePendingEscalations();
+      return FULL_ACCESS_APPROVES_CURRENT_TURN_NOTICE;
+    }
+    return MODE_APPLIES_NEXT_TURN_NOTICE;
+  }
+
+  private autoApprovesEscalations(): boolean {
+    return this.currentMode === "full-access";
+  }
+
+  private async approvePendingEscalations(): Promise<void> {
+    const pendingIds = [...this.pendingPermissionHandlers.entries()]
+      .filter(([, handler]) => handler.kind === "command" || handler.kind === "file")
+      .map(([requestId]) => requestId);
+    for (const requestId of pendingIds) {
+      await this.respondToPermission(requestId, { behavior: "allow" });
     }
   }
 
@@ -6990,6 +7011,9 @@ export class CodexAppServerAgentSession implements AgentSession {
         reason: z.string().nullable().optional(),
       })
       .parse(params);
+    if (this.autoApprovesEscalations()) {
+      return Promise.resolve({ decision: "accept" });
+    }
     const commandPreview = mapCodexExecNotificationToToolCall({
       callId: parsed.itemId,
       command: parsed.command,
@@ -7039,6 +7063,9 @@ export class CodexAppServerAgentSession implements AgentSession {
         reason: z.string().nullable().optional(),
       })
       .parse(params);
+    if (this.autoApprovesEscalations()) {
+      return Promise.resolve({ decision: "accept" });
+    }
     const requestId = `permission-${parsed.itemId}`;
     const request: AgentPermissionRequest = {
       id: requestId,
