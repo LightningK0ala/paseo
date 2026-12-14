@@ -260,12 +260,13 @@ function selectForkContextRows(input: {
     );
   }
   const boundarySeq = projectedRows[boundaryIndex].seqEnd;
-  if (projectedRows.some((row) => row.seqStart <= boundarySeq && row.seqEnd > boundarySeq)) {
-    throw new Error(
-      "This checkpoint changed after it was created. Fork from a later completed response instead.",
-    );
-  }
-  const projected = projectedRows.filter((row) => row.seqEnd <= boundarySeq);
+  // Project only what had happened by the boundary. An item that changed
+  // later (Codex often replies while one of its tool calls is still running)
+  // then shows as it stood at the boundary, not with its later state.
+  const projected = projectTimelineRows({
+    rows: input.rows.filter((row) => row.seq <= boundarySeq),
+    mode: "projected",
+  });
 
   return {
     items: projected.map((entry) => entry.item),
