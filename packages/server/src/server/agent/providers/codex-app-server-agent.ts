@@ -1930,8 +1930,9 @@ function codexImageOutputFromResult(result: unknown): ProviderImageOutput | null
   if (typeof result === "string") {
     const trimmed = result.trim();
     if (
-      trimmed.toLowerCase().startsWith("data:image/") ||
-      (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length > 64)
+      trimmed.slice(0, 11).toLowerCase() === "data:image/" ||
+      // Avoid a backtracking stack proportional to multi-megabyte image results.
+      (trimmed.length > 64 && !/[^A-Za-z0-9+/]/.test(trimmed.replace(/={1,2}$/, "")))
     ) {
       return { data: trimmed };
     }
