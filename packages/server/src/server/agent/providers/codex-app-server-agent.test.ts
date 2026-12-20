@@ -6126,6 +6126,11 @@ describe("Codex app-server provider", () => {
   });
 
   test.each([
+    [
+      "savedPath with a large inline result",
+      { savedPath: "/tmp/generated.png", result: "A".repeat(5_000_000) },
+      "file:///tmp/generated.png",
+    ],
     ["savedPath", { savedPath: "/tmp/generated-camel.png" }, "file:///tmp/generated-camel.png"],
     ["saved_path", { saved_path: "/tmp/generated-snake.png" }, "file:///tmp/generated-snake.png"],
   ])(
