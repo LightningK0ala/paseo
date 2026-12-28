@@ -771,6 +771,8 @@ export class AgentManager {
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
+  /** Agents whose session is closed or closing. A turn that starts late must not revive them. */
+  private readonly closingAgents = new WeakSet<ManagedAgent>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
@@ -1852,7 +1854,13 @@ export class AgentManager {
     await this.drainSessionEvents(agentId);
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
-    await agent.session.close();
+    this.closingAgents.add(agent);
+    try {
+      await agent.session.close();
+    } catch (error) {
+      this.closingAgents.delete(agent);
+      throw error;
+    }
     this.cancelRunningProviderSubagents(agentId);
     const closedAgent = this.prepareAgentForClosure(agent, "agent closed");
 
@@ -2581,11 +2589,15 @@ export class AgentManager {
     const { agent, agentId, pendingRun, prompt, options } = params;
     try {
       const result = await agent.session.startTurn(prompt, options);
-      if (pendingRun.settled) {
+      if (pendingRun.settled || this.closingAgents.has(agent)) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
       }
       return result.turnId;
     } catch (error) {
+      if (this.closingAgents.has(agent)) {
+        this.runs.settleForegroundRun(agentId, pendingRun.token);
+        throw error;
+      }
       if (pendingRun.settled) {
         throw error;
       }

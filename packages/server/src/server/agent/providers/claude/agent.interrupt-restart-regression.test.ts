@@ -5,6 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { AgentManager } from "../../agent-manager.js";
+import { AgentStorage } from "../../agent-storage.js";
 import { ClaudeAgentClient } from "./agent.js";
 import { claudeProjectDirSync } from "./project-dir.js";
 import { ClaudeSessionHistory } from "./session-history.js";
@@ -1139,7 +1140,8 @@ test("the first prompt after rewinding a chat that was just reopened gets its an
   }
 });
 
-test("a prompt stopped while its chat's history is read never reaches Claude", async () => {
+/** A reopened chat whose first prompt waits for its history until `finishReading`. */
+async function openChatWithSlowHistory() {
   const root = mkdtempSync(path.join(tmpdir(), "claude-stop-during-history-"));
   vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(root, "config"));
   const projectDir = claudeProjectDirSync(root, { configDir: path.join(root, "config") });
@@ -1177,15 +1179,27 @@ test("a prompt stopped while its chat's history is read never reaches Claude", a
     resolveBinary: async () => "/test/claude/bin",
   });
   client.isAvailable = async () => true;
-  const manager = new AgentManager({ clients: { claude: client }, logger });
+  const registry = new AgentStorage(path.join(root, "agents"), logger);
+  const manager = new AgentManager({ clients: { claude: client }, registry, logger });
 
+  const { id } = await manager.importProviderSession({
+    provider: "claude",
+    providerHandleId: "slow-session",
+    cwd: root,
+    workspaceId: "workspace",
+  });
+  const cleanUp = () => {
+    replayTasks.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  };
+  return { manager, registry, id, queries, replayTasks, finishReading, cleanUp };
+}
+
+test("a prompt stopped while its chat's history is read never reaches Claude", async () => {
+  const chat = await openChatWithSlowHistory();
+  const { manager, id, queries, replayTasks, finishReading } = chat;
   try {
-    const { id } = await manager.importProviderSession({
-      provider: "claude",
-      providerHandleId: "slow-session",
-      cwd: root,
-      workspaceId: "workspace",
-    });
     const stopped = collectUntilTerminal(manager.streamAgent(id, "Stop me"));
     await waitFor(() => replayTasks.mock.calls.length === 1);
     await manager.cancelAgentRun(id);
@@ -1205,8 +1219,25 @@ test("a prompt stopped while its chat's history is read never reaches Claude", a
 
     await manager.closeAgent(id);
   } finally {
-    replayTasks.mockRestore();
-    vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true });
+    chat.cleanUp();
+  }
+});
+
+test("a chat closed while its history is read for a prompt is saved as closed", async () => {
+  const chat = await openChatWithSlowHistory();
+  const { manager, registry, id, replayTasks, finishReading } = chat;
+  try {
+    const run = collectUntilTerminal(manager.streamAgent(id, "Too late")).catch((error) => error);
+    await waitFor(() => replayTasks.mock.calls.length === 1);
+    await manager.closeAgent(id);
+    finishReading();
+    await run;
+    await manager.flush();
+
+    expect((await registry.get(id))?.lastStatus).toBe("closed");
+    expect(manager.getAgent(id)).toBeNull();
+    expect(queryFactory).not.toHaveBeenCalled();
+  } finally {
+    chat.cleanUp();
   }
 });
