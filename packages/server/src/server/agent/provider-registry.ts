@@ -490,6 +490,7 @@ function wrapClientProvider(
   const listImportableSessions = inner.listImportableSessions?.bind(inner);
   const importSession = inner.importSession?.bind(inner);
   const listFeatures = inner.listFeatures?.bind(inner);
+  const measureHistory = inner.measureHistory?.bind(inner);
   const archiveNativeSession = inner.archiveNativeSession?.bind(inner);
   const unarchiveNativeSession = inner.unarchiveNativeSession?.bind(inner);
   const configuredModelIds = [...profileModels, ...additionalModels].map((model) => model.id);
@@ -530,6 +531,9 @@ function wrapClientProvider(
           { ...options, configuredModelIds },
         ),
       ),
+    measureHistory: measureHistory
+      ? async (handle) => await measureHistory({ ...handle, provider: inner.provider })
+      : undefined,
     fetchCatalog: async (options, context) => {
       const catalog = await inner.fetchCatalog({ ...options, providerOptions }, context);
       return {

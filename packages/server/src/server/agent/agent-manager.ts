@@ -1416,11 +1416,8 @@ export class AgentManager {
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const session = await client.resumeSession(
-      handle,
-      providerLaunchConfig,
-      launchContext,
-      currentResumeOptions,
+    const session = await this.resumeProviderSession(resolvedAgentId, client, handle, () =>
+      client.resumeSession(handle, providerLaunchConfig, launchContext, currentResumeOptions),
     );
     await this.requireExternalMcpSupport(session, storedConfig);
     return this.registerSession(session, storedConfig, resolvedAgentId, {
@@ -1589,7 +1586,9 @@ export class AgentManager {
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
       session = handle
-        ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
+        ? await this.resumeProviderSession(agentId, client, handle, () =>
+            client.resumeSession(handle, providerLaunchConfig, launchContext),
+          )
         : await client.createSession(providerLaunchConfig, launchContext);
       await this.requireExternalMcpSupport(session, storedConfig);
       this.assertAcceptingAgentRegistrations();
@@ -1638,6 +1637,37 @@ export class AgentManager {
           await this.closeUnregisteredSession(session);
         }
       }
+    }
+  }
+
+  /**
+   * Resuming is where a provider reads its saved conversation. A conversation too large to read can
+   * take the daemon down, and then the line logged before it is all that says which chat it was.
+   */
+  private async resumeProviderSession(
+    agentId: string,
+    client: AgentClient,
+    handle: AgentPersistenceHandle,
+    resume: () => Promise<AgentSession>,
+  ): Promise<AgentSession> {
+    const historyBytes = await client.measureHistory?.(handle).catch(() => null);
+    const load = {
+      agentId,
+      provider: handle.provider,
+      sessionId: handle.sessionId,
+      ...(typeof historyBytes === "number" ? { historyBytes } : {}),
+    };
+    this.logger.info(load, "agent.history_load.start");
+    const startedAt = performance.now();
+    try {
+      const session = await resume();
+      const durationMs = Math.round(performance.now() - startedAt);
+      this.logger.info({ ...load, durationMs }, "agent.history_load.complete");
+      return session;
+    } catch (error) {
+      const durationMs = Math.round(performance.now() - startedAt);
+      this.logger.warn({ ...load, durationMs, err: error }, "agent.history_load.failed");
+      throw error;
     }
   }
 

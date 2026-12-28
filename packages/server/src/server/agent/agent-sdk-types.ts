@@ -761,6 +761,8 @@ export interface AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
   ): Promise<AgentSession>;
+  /** Bytes a saved conversation takes up on disk, or null when they can't be found cheaply. */
+  measureHistory?(handle: AgentPersistenceHandle): Promise<number | null>;
   /** Equal keys share availability and catalogue discovery within this configured client.
    * Include the execution environment and effective configuration; omit to use target identity.
    * force must not affect identity. Resolve before every cache lookup. */

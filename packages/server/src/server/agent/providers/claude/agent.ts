@@ -46,6 +46,7 @@ import {
   ClaudeParentFactsCollector,
   findClaudeSidechainFiles,
   isClaudeSidechainEntry,
+  measureClaudeHistory,
   readClaudeHistoryEntries,
   type ClaudeHistoryEntry,
   type ClaudeSidechainFiles,
@@ -1618,6 +1619,15 @@ export class ClaudeAgentClient implements AgentClient {
       await session.loadPersistedHistory(handle.sessionId);
     }
     return session;
+  }
+
+  async measureHistory(handle: AgentPersistenceHandle): Promise<number | null> {
+    const { cwd } = coerceSessionMetadata(handle.metadata);
+    if (!cwd || !handle.sessionId) return null;
+    const configDir = claudeConfigDir(this.buildProviderEnv());
+    return measureClaudeHistory(
+      claudeTranscriptPathSync({ cwd, sessionId: handle.sessionId, configDir }),
+    );
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {

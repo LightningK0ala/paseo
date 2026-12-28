@@ -186,6 +186,26 @@ export class ClaudeParentFactsCollector implements ClaudeReplayParentFacts {
   }
 }
 
+function claudeSessionDirectory(historyPath: string): string {
+  return path.join(path.dirname(historyPath), path.basename(historyPath, ".jsonl"));
+}
+
+/** Bytes of a session's transcripts, its subagents' included. Null when there is no transcript. */
+export async function measureClaudeHistory(historyPath: string): Promise<number | null> {
+  try {
+    let bytes = (await fs.promises.stat(historyPath)).size;
+    const directory = path.join(claudeSessionDirectory(historyPath), "subagents");
+    if (!fs.existsSync(directory)) return bytes;
+    for (const name of await fs.promises.readdir(directory, { recursive: true })) {
+      if (!name.endsWith(".jsonl")) continue;
+      bytes += (await fs.promises.stat(path.join(directory, name))).size;
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
 export interface ClaudeSidechainFiles {
   transcriptPathsByAgentId: Map<string, string[]>;
   /** agentId -> sidecar metadata, when Claude Code wrote one next to the transcript. */
@@ -232,10 +252,7 @@ function readSubagentMeta(metaPath: string): ClaudeSubagentMeta | null {
 
 /** Finds a session's subagent and workflow transcripts, without reading the transcripts. */
 export async function findClaudeSidechainFiles(historyPath: string): Promise<ClaudeSidechainFiles> {
-  const sessionDirectory = path.join(
-    path.dirname(historyPath),
-    path.basename(historyPath, ".jsonl"),
-  );
+  const sessionDirectory = claudeSessionDirectory(historyPath);
   const sidechainDirectory = path.join(sessionDirectory, "subagents");
   const files: ClaudeSidechainFiles = {
     transcriptPathsByAgentId: new Map(),

@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import pino from "pino";
 import { expect, test } from "vitest";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
@@ -192,6 +193,59 @@ test("loads an archived agent's history after its working directory is removed",
     expect(replies.every((item) => item.type === "assistant_message" && item.text.length > 0)).toBe(
       true,
     );
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    await manager.flush().catch(() => undefined);
+    await storage.flush().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("names the chat in the log before its history load starts", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agent-loading-log-"));
+  const lines: Array<Record<string, unknown>> = [];
+  const logger = pino({ level: "info" }, { write: (line: string) => lines.push(JSON.parse(line)) });
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const baseClient = createTestAgentClients().codex;
+  if (!baseClient) throw new Error("expected Codex test client");
+
+  const agentId = "00000000-0000-4000-8000-000000000303";
+  let loggedWhenLoadBegan: unknown[] = [];
+  const manager = new AgentManager({
+    clients: {
+      codex: {
+        provider: baseClient.provider,
+        capabilities: baseClient.capabilities,
+        createSession: (config, launchContext) => baseClient.createSession(config, launchContext),
+        measureHistory: async () => 372_000_000,
+        resumeSession: (handle, overrides, launchContext) => {
+          loggedWhenLoadBegan = lines
+            .filter((line) => String(line.msg).startsWith("agent.history_load"))
+            .map(({ msg, agentId: id, historyBytes }) => ({ msg, id, historyBytes }));
+          return baseClient.resumeSession(handle, overrides, launchContext);
+        },
+        fetchCatalog: (options) => baseClient.fetchCatalog(options),
+        isAvailable: () => baseClient.isAvailable(),
+      },
+    },
+    registry: storage,
+    logger,
+  });
+
+  try {
+    await manager.createAgent({ provider: "codex", cwd: root }, agentId, {
+      workspaceId: "workspace-log",
+    });
+    await manager.closeAgent(agentId);
+    await ensureAgentLoaded(agentId, { agentManager: manager, agentStorage: storage, logger });
+
+    expect(loggedWhenLoadBegan).toEqual([
+      { msg: "agent.history_load.start", id: agentId, historyBytes: 372_000_000 },
+    ]);
+    expect(lines.find((line) => line.msg === "agent.history_load.complete")).toMatchObject({
+      agentId,
+      durationMs: expect.any(Number),
+    });
   } finally {
     await manager.closeAgent(agentId).catch(() => undefined);
     await manager.flush().catch(() => undefined);
