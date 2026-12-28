@@ -59,6 +59,7 @@ import type { StoredAgentRecord, AgentStorage } from "./agent-storage.js";
 import type { AgentOwner } from "./agent-owner.js";
 import {
   InMemoryAgentTimelineStore,
+  readLatestSavedPage,
   type SeedAgentTimelineOptions,
 } from "./agent-timeline-store.js";
 import type {
@@ -71,6 +72,7 @@ import {
   AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
   AgentStreamCoalescer,
 } from "./agent-stream-coalescer.js";
+import type { AgentHistory } from "./agent-history-source.js";
 import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import {
   AgentRunState,
@@ -259,6 +261,14 @@ export interface SubscribeOptions {
   agentId?: string;
   replayState?: boolean;
 }
+
+interface SavedSubagentListing {
+  done: Promise<void>;
+}
+
+const SLOW_TIMELINE_READ_MS = 500;
+/** An imported chat is named after its first prompt, which is among its first rows. */
+const IMPORT_TITLE_SEARCH_ROWS = 20;
 
 interface HydrateTimelineOptions {
   force?: boolean;
@@ -690,9 +700,9 @@ function buildImportedTimelineRows(entries: readonly ImportedTimelineEntry[]): A
 
 function resolveImportedAgentTitle(
   config: AgentSessionConfig,
-  timelineRows: readonly AgentTimelineRow[],
+  items: readonly AgentTimelineItem[],
 ): string | null {
-  const initialPrompt = getFirstUserMessageTextFromRows(timelineRows);
+  const initialPrompt = getFirstUserMessageText(items);
   if (!initialPrompt) {
     return null;
   }
@@ -703,9 +713,8 @@ function resolveImportedAgentTitle(
   return explicitTitle ?? provisionalTitle ?? null;
 }
 
-function getFirstUserMessageTextFromRows(rows: readonly AgentTimelineRow[]): string | null {
-  for (const row of rows) {
-    const item = row.item;
+function getFirstUserMessageText(items: readonly AgentTimelineItem[]): string | null {
+  for (const item of items) {
     if (item.type !== "user_message") {
       continue;
     }
@@ -746,6 +755,7 @@ export class AgentManager {
   private readonly agents = new Map<string, LiveManagedAgent>();
   private readonly timelineStore = new InMemoryAgentTimelineStore();
   private readonly providerSubagents = new ProviderSubagentStore();
+  private readonly savedSubagentLists = new Map<string, SavedSubagentListing>();
   private readonly agentsAwaitingInitialSnapshotPersist = new Set<string>();
   private readonly sessionEventTails = new Map<string, Promise<void>>();
   private readonly steerEventBarriers = new Map<string, SteerEventBarrier>();
@@ -1197,11 +1207,13 @@ export class AgentManager {
     await this.inFlightAgentCloses?.get(agentId)?.catch(() => undefined);
   }
 
+  /** The items in memory. A saved chat also has older ones on disk; see `readTimeline`. */
   getTimeline(id: string): AgentTimelineItem[] {
     this.requireAgent(id);
     return this.timelineStore.getItems(id);
   }
 
+  /** Every row, including the ones only on disk. */
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
     this.requireAgent(id);
     if (this.durableTimelineStore) {
@@ -1210,17 +1222,49 @@ export class AgentManager {
         mode: "projected",
       }).map((entry) => Object.assign({ seq: entry.seqEnd }, entry));
     }
-    return this.timelineStore.getRows(id);
+    return (await this.readTimeline(id, { direction: "tail", limit: 0 })).rows;
   }
 
+  /** A page of the rows in memory. Use `readTimeline` when older rows may be wanted. */
   fetchTimeline(id: string, options?: AgentTimelineFetchOptions): AgentTimelineFetchResult {
     this.requireAgent(id);
     return this.timelineStore.fetch(id, options);
   }
 
+  /** A page of the whole timeline, read from disk where memory does not reach. */
+  async readTimeline(
+    id: string,
+    options?: AgentTimelineFetchOptions,
+  ): Promise<AgentTimelineFetchResult> {
+    this.requireAgent(id);
+    const startedAt = performance.now();
+    const page = await this.timelineStore.read(id, options);
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (durationMs >= SLOW_TIMELINE_READ_MS) {
+      const { direction, limit } = options ?? {};
+      this.logger.info(
+        { agentId: id, direction, limit, rows: page.rows.length, durationMs },
+        "agent.timeline_read.slow",
+      );
+    }
+    return page;
+  }
+
+  getTimelineEpoch(id: string): string {
+    this.requireAgent(id);
+    return this.timelineStore.getEpoch(id);
+  }
+
   listProviderSubagents(parentAgentId: string): ProviderSubagentDescriptor[] {
     this.requirePublicAgent(parentAgentId);
     return this.providerSubagents.list(parentAgentId);
+  }
+
+  /** Subagents of a saved chat are listed after it opens, so wait for that before listing them. */
+  async loadProviderSubagents(parentAgentId: string): Promise<ProviderSubagentDescriptor[]> {
+    this.requirePublicAgent(parentAgentId);
+    await this.savedSubagentLists.get(parentAgentId)?.done;
+    return this.listProviderSubagents(parentAgentId);
   }
 
   listProviderSubagentActivity(): ProviderSubagentDescriptor[] {
@@ -1249,6 +1293,15 @@ export class AgentManager {
   ): AgentTimelineFetchResult {
     this.requirePublicAgent(parentAgentId);
     return this.providerSubagents.fetchTimeline(parentAgentId, subagentId, options);
+  }
+
+  async readProviderSubagentTimeline(
+    parentAgentId: string,
+    subagentId: string,
+    options?: AgentTimelineFetchOptions,
+  ): Promise<AgentTimelineFetchResult> {
+    this.requirePublicAgent(parentAgentId);
+    return this.providerSubagents.readTimeline(parentAgentId, subagentId, options);
   }
 
   createAgent(
@@ -1482,8 +1535,15 @@ export class AgentManager {
       const importedConfig = await this.normalizeConfig(
         stripInternalPaseoMcpServer(imported.config),
       );
+      const savedStart = await imported.session.savedHistory?.conversation.readForward({
+        startSeq: 1,
+        limit: IMPORT_TITLE_SEARCH_ROWS,
+      });
       const timelineRows = buildImportedTimelineRows(imported.timeline);
-      const initialTitle = resolveImportedAgentTitle(importedConfig, timelineRows);
+      const initialTitle = resolveImportedAgentTitle(
+        importedConfig,
+        savedStart ? savedStart.rows.map(({ item }) => item) : timelineRows.map(({ item }) => item),
+      );
 
       handedToRegistration = true;
       const agent = await this.registerSession(imported.session, importedConfig, resolvedAgentId, {
@@ -1492,10 +1552,11 @@ export class AgentManager {
         timelineRows,
         timelineNextSeq: timelineRows.length + 1,
         persistence: imported.persistence,
-        historyPrimed: true,
+        historyPrimed: !savedStart,
         initialTitle,
         publishWhenReady: true,
       });
+      await this.hydrateTimelineFromProvider(agent.id);
       for (const event of imported.providerSubagentEvents ?? []) {
         const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
         this.dispatch({ type: "provider_subagent", event: update });
@@ -1597,6 +1658,7 @@ export class AgentManager {
         // Wipe the in-memory timeline so registerSession mints a new epoch and
         // hydrateTimelineFromProvider re-streams the freshly read provider history.
         this.timelineStore.delete(agentId);
+        this.savedSubagentLists.delete(agentId);
         for (const event of this.providerSubagents.deleteParent(agentId)) {
           this.dispatch({ type: "provider_subagent", event });
         }
@@ -1651,19 +1713,29 @@ export class AgentManager {
     resume: () => Promise<AgentSession>,
   ): Promise<AgentSession> {
     const historyBytes = await client.measureHistory?.(handle).catch(() => null);
-    const load = {
-      agentId,
-      provider: handle.provider,
-      sessionId: handle.sessionId,
-      ...(typeof historyBytes === "number" ? { historyBytes } : {}),
-    };
+    return this.logHistoryLoad(
+      {
+        agentId,
+        provider: handle.provider,
+        sessionId: handle.sessionId,
+        ...(typeof historyBytes === "number" ? { historyBytes } : {}),
+      },
+      resume,
+    );
+  }
+
+  /** A load that takes the daemon down leaves its start line behind, which names the chat. */
+  private async logHistoryLoad<T>(
+    load: { agentId: string; provider: string; sessionId?: string; historyBytes?: number },
+    run: () => Promise<T>,
+  ): Promise<T> {
     this.logger.info(load, "agent.history_load.start");
     const startedAt = performance.now();
     try {
-      const session = await resume();
+      const result = await run();
       const durationMs = Math.round(performance.now() - startedAt);
       this.logger.info({ ...load, durationMs }, "agent.history_load.complete");
-      return session;
+      return result;
     } catch (error) {
       const durationMs = Math.round(performance.now() - startedAt);
       this.logger.warn({ ...load, durationMs, err: error }, "agent.history_load.failed");
@@ -3344,7 +3416,10 @@ export class AgentManager {
     const liveTimeline = this.timelineStore.getItems(agentId);
     const liveSegment = this.getLastAssistantMessageSegmentFromTimeline(liveTimeline);
     if (!this.durableTimelineStore) {
-      return liveSegment?.text ?? null;
+      if (liveSegment || !this.timelineStore.hasUnheldRows(agentId)) {
+        return liveSegment?.text ?? null;
+      }
+      return this.findSavedAssistantMessage(agentId);
     }
     if (!liveSegment) {
       return await this.durableTimelineStore.getLastAssistantMessage(agentId);
@@ -3358,6 +3433,17 @@ export class AgentManager {
     }
     const durableMessage = await this.durableTimelineStore.getLastAssistantMessage(agentId);
     return durableMessage ? `${durableMessage}${liveSegment.text}` : liveSegment.text;
+  }
+
+  /** The last reply of a saved chat whose latest page holds none, such as a long run of tools. */
+  private async findSavedAssistantMessage(agentId: string): Promise<string | null> {
+    let page = await this.readTimeline(agentId);
+    for (;;) {
+      const text = this.getLastAssistantMessageFromTimeline(page.rows.map((row) => row.item));
+      if (text !== null || !page.hasOlder || page.startSeq === null) return text;
+      const cursor = { epoch: page.epoch, seq: page.startSeq };
+      page = await this.readTimeline(agentId, { direction: "before", cursor });
+    }
   }
 
   private async getLastItemFromStores(agentId: string): Promise<AgentTimelineItem | null> {
@@ -3822,6 +3908,7 @@ export class AgentManager {
 
   private discardRetainedAgentState(agentId: string): void {
     this.timelineStore.delete(agentId);
+    this.savedSubagentLists.delete(agentId);
     this.paseoToolPolicies.delete(agentId);
     for (const event of this.providerSubagents.deleteParent(agentId)) {
       this.dispatch({ type: "provider_subagent", event });
@@ -4088,6 +4175,12 @@ export class AgentManager {
     const broadcast = options?.broadcast ?? false;
     const broadcastTimeline = options?.broadcastTimeline ?? broadcast;
 
+    const savedHistory = this.durableTimelineStore ? null : agent.session.savedHistory;
+    if (savedHistory) {
+      await this.openSavedHistory(agent, savedHistory, options);
+      return;
+    }
+
     if (options?.force) {
       await this.forceHydrateTimelineFromLegacyProviderHistory(
         agent,
@@ -4099,6 +4192,76 @@ export class AgentManager {
     }
 
     await this.primeTimelineFromLegacyProviderHistory(agent, broadcast);
+  }
+
+  /**
+   * Opens a chat on the last page of its saved history. Nothing older is read, and a client that
+   * should hear about it is told to fetch, because the rows it lacks may not be in memory.
+   */
+  private async openSavedHistory(
+    agent: ActiveManagedAgent,
+    history: AgentHistory,
+    options?: HydrateTimelineOptions,
+  ): Promise<void> {
+    const { force = false, signal } = options ?? {};
+    const page = await this.logHistoryLoad(
+      { agentId: agent.id, provider: agent.provider, historyBytes: history.conversation.endSeq },
+      () => readLatestSavedPage(history.conversation),
+    );
+    signal?.throwIfAborted();
+    // A closed agent keeps its timeline for when it is opened again, so it still gets this page.
+    // One that was deleted, or reloaded into a new session, does not want it.
+    const current = this.agents.get(agent.id);
+    if ((current && current !== agent) || !this.timelineStore.has(agent.id)) return;
+    if (force) this.agentStreamCoalescer.flushAndDiscard(agent.id);
+    this.timelineStore.openSaved(agent.id, page, { keepRecordedRows: !force });
+    agent.historyPrimed = true;
+
+    const shouldSend = (value: HydrateTimelineOptions["broadcast"]) =>
+      typeof value === "function" ? value() : (value ?? false);
+    const broadcast = shouldSend(options?.broadcast);
+    if (force) {
+      for (const event of this.providerSubagents.deleteParent(agent.id)) {
+        if (broadcast) this.dispatch({ type: "provider_subagent", event });
+      }
+    }
+    const listing: SavedSubagentListing = { done: Promise.resolve() };
+    this.savedSubagentLists.set(agent.id, listing);
+    listing.done = this.listSavedSubagents(agent, history, listing, broadcast);
+    if (shouldSend(options?.broadcastTimeline ?? options?.broadcast)) {
+      const epoch = this.timelineStore.getEpoch(agent.id);
+      this.dispatch({ type: "timeline_replacement", agentId: agent.id, epoch });
+    }
+    if (force) {
+      this.touchUpdatedAt(agent);
+      this.emitState(agent);
+    }
+  }
+
+  private async listSavedSubagents(
+    agent: ActiveManagedAgent,
+    history: AgentHistory,
+    listing: SavedSubagentListing,
+    broadcast: boolean,
+  ): Promise<void> {
+    try {
+      const events = await history.listSubagents();
+      if (this.savedSubagentLists.get(agent.id) !== listing) return;
+      const known = new Set(this.providerSubagents.list(agent.id).map(({ id }) => id));
+      for (const event of events) {
+        if (known.has(event.id)) continue;
+        const update = this.providerSubagents.apply(agent.id, agent.provider, event);
+        if (broadcast) this.dispatch({ type: "provider_subagent", event: update });
+      }
+      for (const id of new Set(events.map((event) => event.id))) {
+        if (known.has(id)) continue;
+        this.providerSubagents.setSavedConversation(agent.id, id, () =>
+          history.subagentConversation(id),
+        );
+      }
+    } catch (error) {
+      this.logger.warn({ err: error, agentId: agent.id }, "Failed to list saved subagents");
+    }
   }
 
   private async forceHydrateTimelineFromLegacyProviderHistory(

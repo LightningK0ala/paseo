@@ -718,17 +718,17 @@ plans, and mode changes; requesting permission does not end the turn.
 
 ### Events
 
-| Name                         | Event fields                             | Trigger                                            |
-| ---------------------------- | ---------------------------------------- | -------------------------------------------------- |
-| `agent.created`              | `agent`                                  | Ordinary creation finishes; excludes import/resume |
-| `agent.closed`               | `agent`                                  | A live agent runtime closes                        |
-| `agent.turn_started`         | `agent`, `turnId`                        | Live turn starts                                   |
-| `agent.turn_ended`           | `agent`, `turnId`, `outcome`, `timeline` | Live turn completes, fails, or is canceled         |
-| `agent.permission_requested` | `agent`, `request`                       | Permission or question becomes pending             |
-| `agent.permission_resolved`  | `agent`, `requestId`, `resolution`       | Pending request is answered or cleared             |
-| `agent.archived`             | `agent`, `archivedAt`                    | Archive state is saved                             |
-| `workspace.created`          | `workspace`                              | Record created; directory available                |
-| `workspace.archived`         | `workspace`                              | Archive state is saved                             |
+| Name                         | Event fields                             | Trigger                                                                                                                 |
+| ---------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `agent.created`              | `agent`                                  | Ordinary creation finishes; excludes import/resume                                                                      |
+| `agent.closed`               | `agent`                                  | A live agent runtime closes                                                                                             |
+| `agent.turn_started`         | `agent`, `turnId`                        | Live turn starts                                                                                                        |
+| `agent.turn_ended`           | `agent`, `turnId`, `outcome`, `timeline` | Live turn completes, fails, or is canceled. For a long saved chat, `timeline` starts at the page the chat was opened on |
+| `agent.permission_requested` | `agent`, `request`                       | Permission or question becomes pending                                                                                  |
+| `agent.permission_resolved`  | `agent`, `requestId`, `resolution`       | Pending request is answered or cleared                                                                                  |
+| `agent.archived`             | `agent`, `archivedAt`                    | Archive state is saved                                                                                                  |
+| `workspace.created`          | `workspace`                              | Record created; directory available                                                                                     |
+| `workspace.archived`         | `workspace`                              | Archive state is saved                                                                                                  |
 
 Agent events exclude internal utility agents. Archive events can precede runtime/worktree cleanup;
 closing an agent that is already closed does not emit another `agent.closed` event.

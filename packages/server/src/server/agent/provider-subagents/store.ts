@@ -1,6 +1,7 @@
+import type { AgentHistorySource } from "../agent-history-source.js";
 import type { AgentProvider, AgentTimelineItem } from "../agent-sdk-types.js";
 import { limitAgentTimelineItemContent } from "../agent-timeline-content.js";
-import { InMemoryAgentTimelineStore } from "../agent-timeline-store.js";
+import { InMemoryAgentTimelineStore, readLatestSavedPage } from "../agent-timeline-store.js";
 import type {
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
@@ -75,9 +76,15 @@ function stickyField<T>(next: T | undefined, previous: T | null | undefined): T 
   return next === undefined ? (previous ?? null) : next;
 }
 
+interface SavedConversation {
+  load: () => Promise<AgentHistorySource | null>;
+  opening?: Promise<void>;
+}
+
 export class ProviderSubagentStore {
   private readonly descriptors = new Map<string, ProviderSubagentDescriptor>();
   private readonly timelines = new InMemoryAgentTimelineStore();
+  private readonly savedConversations = new Map<string, SavedConversation>();
 
   apply(
     parentAgentId: string,
@@ -88,6 +95,7 @@ export class ProviderSubagentStore {
     if (event.type === "remove") {
       this.descriptors.delete(key);
       this.timelines.delete(key);
+      this.savedConversations.delete(key);
       return { type: "remove", parentAgentId, subagentId: event.id };
     }
 
@@ -153,12 +161,51 @@ export class ProviderSubagentStore {
     return this.timelines.fetch(storeKey(parentAgentId, subagentId), options);
   }
 
+  /** Says where a saved subagent's conversation is. It is read when somebody first opens it. */
+  setSavedConversation(
+    parentAgentId: string,
+    subagentId: string,
+    load: SavedConversation["load"],
+  ): void {
+    this.savedConversations.set(storeKey(parentAgentId, subagentId), { load });
+  }
+
+  async readTimeline(
+    parentAgentId: string,
+    subagentId: string,
+    options?: AgentTimelineFetchOptions,
+  ): Promise<AgentTimelineFetchResult> {
+    const key = storeKey(parentAgentId, subagentId);
+    const saved = this.savedConversations.get(key);
+    if (saved) {
+      saved.opening ??= this.openSaved(key, saved);
+      await saved.opening;
+    }
+    return this.timelines.read(key, options);
+  }
+
+  private async openSaved(key: string, saved: SavedConversation): Promise<void> {
+    try {
+      const source = await saved.load();
+      const isCurrent = () => this.savedConversations.get(key) === saved;
+      if (source && isCurrent()) {
+        const page = await readLatestSavedPage(source);
+        if (isCurrent()) this.timelines.openSaved(key, page, { keepRecordedRows: true });
+      }
+      if (isCurrent()) this.savedConversations.delete(key);
+    } catch (error) {
+      saved.opening = undefined;
+      throw error;
+    }
+  }
+
   deleteParent(parentAgentId: string): ProviderSubagentStoreEvent[] {
     const events: ProviderSubagentStoreEvent[] = [];
     for (const subagent of this.list(parentAgentId)) {
       const key = storeKey(parentAgentId, subagent.id);
       this.descriptors.delete(key);
       this.timelines.delete(key);
+      this.savedConversations.delete(key);
       events.push({ type: "remove", parentAgentId, subagentId: subagent.id });
     }
     return events;

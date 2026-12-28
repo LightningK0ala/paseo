@@ -4710,12 +4710,11 @@ export class Session {
   private deliverTimelineReplacement(agentId: string, initiatingSource?: object): void {
     const agent = this.agentManager.getAgent(agentId);
     if (!agent) return;
-    const timeline = this.agentManager.fetchTimeline(agentId, { limit: 0 });
-    const epoch = timeline.epoch;
+    const epoch = this.agentManager.getTimelineEpoch(agentId);
 
     if (this.clientSources.size === 0 || !this.onMessageToSource) {
       if (!this.supports(CLIENT_CAPS.timelineReplacementInvalidation)) {
-        this.emitReconstructedTimelineRows(agentId, agent.provider, timeline.rows, epoch);
+        void this.replayWholeTimeline(agentId, agent.provider);
       }
       return;
     }
@@ -4741,8 +4740,21 @@ export class Session {
         !this.delivery.isModern(source) &&
         !capabilities.has(CLIENT_CAPS.timelineReplacementInvalidation)
       ) {
-        this.emitReconstructedTimelineRows(agentId, agent.provider, timeline.rows, epoch, source);
+        void this.replayWholeTimeline(agentId, agent.provider, source);
       }
+    }
+  }
+
+  private async replayWholeTimeline(
+    agentId: string,
+    provider: ManagedAgent["provider"],
+    source?: object,
+  ): Promise<void> {
+    try {
+      const { rows, epoch } = await this.agentManager.readTimeline(agentId, { limit: 0 });
+      this.emitReconstructedTimelineRows(agentId, provider, rows, epoch, source);
+    } catch (error) {
+      this.sessionLogger.warn({ err: error, agentId }, "Failed to replay a replaced timeline");
     }
   }
 
@@ -7639,7 +7651,7 @@ export class Session {
       });
       const agentPayload = await this.buildAgentPayload(snapshot);
 
-      const fetchedControlTimeline = this.agentManager.fetchTimeline(msg.agentId, {
+      const fetchedControlTimeline = await this.agentManager.readTimeline(msg.agentId, {
         direction,
         cursor,
         limit: pageLimit,
@@ -7767,16 +7779,10 @@ export class Session {
         agentStorage: this.agentStorage,
         logger: this.sessionLogger,
       });
+      const epoch = this.agentManager.getTimelineEpoch(msg.agentId);
       const rows = await this.agentManager.getTimelineRows(msg.agentId);
-      const { epoch } = this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
       const result = await searchTimeline({ rows, query: msg.query, cursor: msg.cursor });
-      if (
-        this.agentManager.fetchTimeline(msg.agentId, { direction: "tail", limit: 1 }).epoch !==
-        epoch
-      ) {
+      if (this.agentManager.getTimelineEpoch(msg.agentId) !== epoch) {
         throw new Error("History changed; search again");
       }
       this.emitForSource(
@@ -7821,11 +7827,7 @@ export class Session {
         logger: this.sessionLogger,
       });
       const rows = await this.agentManager.getTimelineRows(msg.agentId);
-      const timeline = this.agentManager.fetchTimeline(msg.agentId, {
-        direction: "tail",
-        limit: 1,
-      });
-      const index = buildTimelinePromptIndex(timeline.epoch, rows);
+      const index = buildTimelinePromptIndex(this.agentManager.getTimelineEpoch(msg.agentId), rows);
       this.emitForSource(
         {
           type: "agent.timeline.list_prompts.response",
@@ -7873,7 +7875,7 @@ export class Session {
         payload: {
           requestId: msg.requestId,
           parentAgentId: msg.parentAgentId,
-          subagents: this.agentManager.listProviderSubagents(msg.parentAgentId),
+          subagents: await this.agentManager.loadProviderSubagents(msg.parentAgentId),
           error: null,
         },
       });
@@ -7901,6 +7903,7 @@ export class Session {
         agentStorage: this.agentStorage,
         logger: this.sessionLogger,
       });
+      await this.agentManager.loadProviderSubagents(msg.parentAgentId);
       const descriptor = this.agentManager.getProviderSubagent(msg.parentAgentId, msg.subagentId);
       if (!descriptor) {
         throw new Error("Provider subagent not found");
@@ -7909,7 +7912,7 @@ export class Session {
       const supportsProjection = source
         ? this.supportsForSource(CLIENT_CAPS.projectedSubagentTimeline, source)
         : this.supports(CLIENT_CAPS.projectedSubagentTimeline);
-      const timeline = this.agentManager.fetchProviderSubagentTimeline(
+      const timeline = await this.agentManager.readProviderSubagentTimeline(
         msg.parentAgentId,
         msg.subagentId,
         {
@@ -8029,7 +8032,7 @@ export class Session {
         logger: this.sessionLogger,
       });
       const agentPayload = await this.buildAgentPayload(snapshot);
-      const timeline = this.agentManager.fetchTimeline(msg.agentId, {
+      const timeline = await this.agentManager.readTimeline(msg.agentId, {
         direction: "tail",
         limit: 0,
       });

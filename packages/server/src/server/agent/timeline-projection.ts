@@ -44,34 +44,17 @@ export interface ProjectedTimelinePageSelection {
   hasNewer: boolean;
 }
 
-function appendSeqToRanges(ranges: TimelineSeqRange[], seq: number): TimelineSeqRange[] {
-  if (ranges.length === 0) {
-    return [{ startSeq: seq, endSeq: seq }];
-  }
-
-  const next = [...ranges];
-  const last = next[next.length - 1];
-  if (!last) {
-    return [{ startSeq: seq, endSeq: seq }];
-  }
-
-  if (seq <= last.endSeq + 1) {
-    next[next.length - 1] = { ...last, endSeq: Math.max(last.endSeq, seq) };
-    return next;
-  }
-
-  next.push({ startSeq: seq, endSeq: seq });
-  return next;
-}
-
 function mergeSeqRanges(
   existing: TimelineSeqRange[],
   incoming: TimelineSeqRange[],
 ): TimelineSeqRange[] {
-  let merged = [...existing];
+  const merged = [...existing];
   for (const range of incoming) {
-    for (let seq = range.startSeq; seq <= range.endSeq; seq += 1) {
-      merged = appendSeqToRanges(merged, seq);
+    const last = merged.at(-1);
+    if (last && range.startSeq <= last.endSeq + 1) {
+      merged[merged.length - 1] = { ...last, endSeq: Math.max(last.endSeq, range.endSeq) };
+    } else {
+      merged.push({ ...range });
     }
   }
   return merged;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { InMemoryAgentTimelineStore } from "./agent-timeline-store.js";
+import type { AgentHistoryRow, AgentHistorySource } from "./agent-history-source.js";
+import { InMemoryAgentTimelineStore, readLatestSavedPage } from "./agent-timeline-store.js";
 
 describe("InMemoryAgentTimelineStore", () => {
   it("clamps an overshooting before cursor into the bounded tail window", () => {
@@ -210,4 +211,103 @@ it("includes transitive tool updates in a contiguous projected tail", () => {
   const tail = store.fetch("a", { limit: 1 });
   expect(tail.rows.map((row) => row.seqStart)).toEqual([1, 2, 3, 5]);
   expect(tail).toMatchObject({ startSeq: 1, endSeq: 6, hasOlder: false });
+});
+
+/** Prompts "1" to "<count>", each owning ten numbers, handed out in pages of the size asked for. */
+function savedPrompts(count: number): AgentHistorySource {
+  const all = Array.from({ length: count }, (_, index): AgentHistoryRow => {
+    const item = { type: "user_message" as const, text: `${index + 1}`, messageId: `${index + 1}` };
+    return { seqStart: index * 10 + 1, seqEnd: index * 10 + 10, item };
+  });
+  const page = (rows: AgentHistoryRow[]) => ({
+    rows,
+    reachedStart: rows[0] === all[0],
+    reachedEnd: rows.at(-1) === all.at(-1),
+  });
+  return {
+    endSeq: count * 10,
+    readBackward: async ({ endSeq, limit }) =>
+      page(all.filter((row) => row.seqStart <= endSeq).slice(-limit)),
+    readForward: async ({ startSeq, limit }) =>
+      page(all.filter((row) => row.seqEnd >= startSeq).slice(0, limit || undefined)),
+  };
+}
+
+describe("a timeline that continues a saved conversation", () => {
+  async function openSaved(count: number): Promise<InMemoryAgentTimelineStore> {
+    const store = new InMemoryAgentTimelineStore();
+    store.openSaved("agent-1", await readLatestSavedPage(savedPrompts(count)));
+    store.append("agent-1", { type: "assistant_message", text: "live" });
+    return store;
+  }
+
+  function texts(rows: ReadonlyArray<{ item: { type: string } }>): string[] {
+    return rows.map(({ item }) => ("text" in item ? String(item.text) : item.type));
+  }
+
+  it("holds the latest page and numbers live rows after the saved ones", async () => {
+    const store = await openSaved(1000);
+
+    expect(texts(store.getRows("agent-1")).slice(0, 2)).toEqual(["801", "802"]);
+    const tail = await store.read("agent-1", { limit: 2 });
+    expect(texts(tail.rows)).toEqual(["1000", "live"]);
+    expect(tail).toMatchObject({
+      hasOlder: true,
+      window: { minSeq: 1, maxSeq: 10_001 },
+      startSeq: 9_991,
+      endSeq: 10_001,
+    });
+  });
+
+  it("scrolls back to the first row without a gap or a repeat", async () => {
+    const store = await openSaved(430);
+    const epoch = store.getEpoch("agent-1");
+    let page = await store.read("agent-1", { limit: 150 });
+    const seen = texts(page.rows);
+    const starts = [page.startSeq];
+    while (page.hasOlder) {
+      const cursor = { epoch, seq: page.startSeq ?? 0 };
+      page = await store.read("agent-1", { direction: "before", cursor, limit: 150 });
+      expect(page.endSeq).toBe(cursor.seq - 1);
+      seen.unshift(...texts(page.rows));
+      starts.push(page.startSeq);
+    }
+
+    expect(seen).toEqual([...Array.from({ length: 430 }, (_, index) => `${index + 1}`), "live"]);
+    expect(starts).toEqual([2_811, 1_311, 1]);
+  });
+
+  it("reads on from a cursor older than the rows it holds", async () => {
+    const store = await openSaved(300);
+    const epoch = store.getEpoch("agent-1");
+
+    const start = await store.read("agent-1", {
+      direction: "after",
+      cursor: { epoch, seq: 0 },
+      limit: 3,
+    });
+    expect(texts(start.rows)).toEqual(["1", "2", "3"]);
+    expect(start).toMatchObject({ gap: false, reset: false, hasNewer: true, endSeq: 30 });
+
+    const rest = await store.read("agent-1", {
+      direction: "after",
+      cursor: { epoch, seq: 30 },
+      limit: 0,
+    });
+    expect(rest.rows).toHaveLength(298);
+    expect(texts(rest.rows).slice(0, 1)).toEqual(["4"]);
+    expect(texts(rest.rows).slice(-2)).toEqual(["300", "live"]);
+    expect(rest).toMatchObject({ hasNewer: false, endSeq: 3_001 });
+  });
+
+  it("answers from the new timeline when it was replaced during the read", async () => {
+    const store = await openSaved(300);
+    const cursor = { epoch: store.getEpoch("agent-1"), seq: 1_001 };
+    const reading = store.read("agent-1", { direction: "before", cursor, limit: 5 });
+    store.initialize("agent-1", { items: [{ type: "user_message", text: "rewound" }] });
+
+    const page = await reading;
+    expect(texts(page.rows)).toEqual(["rewound"]);
+    expect(page).toMatchObject({ reset: true, epoch: store.getEpoch("agent-1") });
+  });
 });

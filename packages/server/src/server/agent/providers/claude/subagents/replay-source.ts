@@ -143,6 +143,8 @@ export interface ClaudeReplaySubagentInput {
    * `entries` is exhausted, so it may be filled while they are read.
    */
   parentFacts?: ClaudeReplayParentFacts;
+  /** Told the id this subagent is shown under, once a parent Task admits it. */
+  onAdmitted?: (id: string) => void;
 }
 
 export interface ClaudeReplayParentFacts {
@@ -357,6 +359,7 @@ export async function observeReplaySubagents(input: {
         parentSubagentId: ownerId,
       });
       for (const observation of observed) observations.push(observation);
+      subagent.onAdmitted?.(link.id);
       if (subagent.parentFacts) resolvedParents.set(link.id, subagent.parentFacts);
       unresolved.splice(index, 1);
       madeProgress = true;

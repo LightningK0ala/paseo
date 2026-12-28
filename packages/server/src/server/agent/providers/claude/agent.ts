@@ -28,7 +28,6 @@ import {
 import {
   mapTaskNotificationSystemRecordToToolCall,
   mapTaskNotificationUserContentToToolCall,
-  readTaskNotificationToolUseIdFromHistoryRecord,
 } from "./task-notification-tool-call.js";
 import {
   findClaudeModel,
@@ -42,15 +41,12 @@ import {
   parseClaudeCodeVersion,
   resolveClaudeDisabledThinkingForModel,
 } from "./model-manifest.js";
+import { measureClaudeHistory, type ClaudeHistoryEntry } from "./history-reader.js";
 import {
-  ClaudeParentFactsCollector,
-  findClaudeSidechainFiles,
-  isClaudeSidechainEntry,
-  measureClaudeHistory,
-  readClaudeHistoryEntries,
-  type ClaudeHistoryEntry,
-  type ClaudeSidechainFiles,
-} from "./history-reader.js";
+  ClaudeSessionHistory,
+  type ClaudeHistoryConverter,
+  type ClaudeRewindTurnAnchor,
+} from "./session-history.js";
 import { parsePartialJsonObject } from "./partial-json.js";
 import { ClaudeSidechainTracker } from "./sidechain-tracker.js";
 import { readClaudeSubagentHandback } from "./subagent-handback.js";
@@ -59,15 +55,7 @@ import {
   ClaudeTaskProtocolSource,
   type ClaudeHookObservationInput,
 } from "./subagents/live-source.js";
-import {
-  observeReplaySubagents,
-  type ClaudeReplaySubagentInput,
-} from "./subagents/replay-source.js";
 import { foldSubagentObservations, type SubagentObservation } from "./subagents/observation.js";
-import {
-  ClaudeWorkflowLinkCollector,
-  observeReplayWorkflows,
-} from "./subagents/workflow-replay-source.js";
 import { readClaudeWorkflowResultFile } from "./subagents/workflow-output.js";
 import { buildClaudeFeatures, claudeModelSupportsFastMode } from "./feature-definitions.js";
 import {
@@ -90,7 +78,6 @@ import {
   revertClaudeFiles,
   type ClaudeRewindSdk,
 } from "./rewind.js";
-import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPathSync } from "./project-dir.js";
 import { THINKING_APPLIES_NEXT_TURN_NOTICE } from "../../provider-notices.js";
 import {
@@ -320,28 +307,9 @@ interface AsyncMessageInput<T> {
   iterable: AsyncIterable<T>;
 }
 
-interface ClaudeReplayOwnership {
-  restoredIds: ReadonlySet<string>;
-  toolOwners: ReadonlyMap<string, string>;
-  /** Ids of the parent's own user records, so that a queued prompt that also has one shows once. */
-  userRecordIds: Set<string>;
-  /** The parent's Task calls, keyed by tool-call id, so their cards replay labeled as they were live. */
-  subagentToolCalls: ReadonlyMap<string, ClaudeSubagentCardFacts>;
-}
-
 interface ClaudeSubagentCardFacts {
   title?: string;
   description?: string;
-}
-
-interface PersistedTimelineEntry {
-  item: AgentTimelineItem;
-  timestamp?: string;
-}
-
-interface ClaudeRewindTurnAnchor {
-  userMessageId: string;
-  assistantMessageId: string | null;
 }
 
 type ClaudeConversationRewindTarget =
@@ -1541,6 +1509,23 @@ export function readEventIdentifiers(message: SDKMessage): EventIdentifiers {
   };
 }
 
+/** Reads a byte, so that a transcript that cannot be read is noticed when the chat opens. */
+async function measureReadableFile(file: string): Promise<number | null> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(file, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    await handle.read(Buffer.alloc(1), 0, 1, 0);
+    return (await handle.stat()).size;
+  } finally {
+    await handle.close();
+  }
+}
+
 export class ClaudeAgentClient implements AgentClient {
   readonly provider = "claude" as const;
   readonly capabilities = CLAUDE_CAPABILITIES;
@@ -1616,7 +1601,7 @@ export class ClaudeAgentClient implements AgentClient {
       rewindSdk: this.rewindSdk,
     });
     if (handle.sessionId) {
-      await session.loadPersistedHistory(handle.sessionId);
+      await session.openSavedHistory(handle.sessionId);
     }
     return session;
   }
@@ -2165,11 +2150,10 @@ class ClaudeAgentSession implements AgentSession {
       this.toolUseCache.has(toolUseId) &&
       this.taskProtocolSource.needsSyntheticParentToolCard(toolUseId),
   });
-  private persistedHistory: PersistedTimelineEntry[] = [];
-  private persistedProviderSubagentEvents: Extract<
-    AgentStreamEvent,
-    { type: "provider_subagent" }
-  >[] = [];
+  /** The saved conversation this session continues, or null for a new one. */
+  savedHistory: ClaudeSessionHistory<ToolUseCacheEntry> | null = null;
+  private savedTasksRestored = false;
+  private savedToolCallsRestored = false;
   private historyPending = false;
   private turnState: TurnState = "idle";
   private nextTurnOrdinal = 1;
@@ -2194,6 +2178,9 @@ class ClaudeAgentSession implements AgentSession {
   private userMessageIds: string[] = [];
   private readonly emittedUserMessageIds = new Set<string>();
   private readonly rewindTurnAnchors: ClaudeRewindTurnAnchor[] = [];
+  /** A live reply that belongs to the last saved prompt, whose anchor has not been read. */
+  private savedTurnReplyId: string | null = null;
+  private rewindAnchorsRestored = false;
   private readonly rewindSdk: ClaudeRewindSdk;
   private pendingFreshSessionId: string | null = null;
   private recentStderr = "";
@@ -2302,6 +2289,11 @@ class ClaudeAgentSession implements AgentSession {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
+    if (this.savedHistory && !this.savedTasksRestored) {
+      await this.restoreSavedTasks(this.savedHistory);
+      // A turn starts subagents of its own, so the saved ones have to be told apart first.
+      await this.savedHistory.listSubagents().catch(() => undefined);
+    }
     if (this.closed) {
       throw new Error("Claude session is closed");
     }
@@ -2472,26 +2464,36 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
-    if (
-      !this.historyPending ||
-      (this.persistedHistory.length === 0 && this.persistedProviderSubagentEvents.length === 0)
-    ) {
+    const history = this.savedHistory;
+    if (!this.historyPending || !history) {
       return;
     }
-    const history = this.persistedHistory;
-    const providerSubagentEvents = this.persistedProviderSubagentEvents;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
     this.historyPending = false;
-    for (const entry of history) {
-      yield {
-        type: "timeline",
-        item: entry.item,
-        provider: "claude",
-        timestamp: entry.timestamp,
-      };
+    const page = await history.conversation.readForward({ startSeq: 1, limit: 0 });
+    for (const { item, timestamp } of page.rows) {
+      yield { type: "timeline", item, provider: "claude", timestamp };
     }
-    yield* providerSubagentEvents;
+    const events = await history.listSubagents();
+    const lastEvents = new Set(new Map(events.map((event) => [event.id, event])).values());
+    for (const event of events) {
+      // A subagent's outcome comes after its conversation.
+      const isOutcome = lastEvents.has(event) && event.type === "upsert" && Boolean(event.status);
+      if (!isOutcome) yield { type: "provider_subagent", provider: "claude", event };
+      if (lastEvents.has(event)) yield* this.streamSubagentHistory(history, event.id);
+      if (isOutcome) yield { type: "provider_subagent", provider: "claude", event };
+    }
+  }
+
+  private async *streamSubagentHistory(
+    history: ClaudeSessionHistory<ToolUseCacheEntry>,
+    id: string,
+  ): AsyncGenerator<AgentStreamEvent> {
+    const conversation = await history.subagentConversation(id);
+    const page = await conversation?.readForward({ startSeq: 1, limit: 0 });
+    for (const { item, timestamp } of page?.rows ?? []) {
+      const event = { type: "timeline" as const, id, item, ...(timestamp ? { timestamp } : {}) };
+      yield { type: "provider_subagent", provider: "claude", event };
+    }
   }
 
   async getAvailableModes(): Promise<AgentMode[]> {
@@ -2865,6 +2867,8 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   async revertConversation(input: { messageId: string; signal?: AbortSignal }): Promise<void> {
+    await this.restoreRewindAnchors();
+    input.signal?.throwIfAborted();
     const target = this.resolveConversationRewindTarget(input.messageId);
     if (target.kind === "fresh-session") {
       this.startFreshConversationSession();
@@ -2981,6 +2985,7 @@ class ClaudeAgentSession implements AgentSession {
       };
     }
 
+    await this.restoreRewindAnchors();
     const candidates = this.getRewindCandidateUserMessageIds();
     if (candidates.length === 0) {
       return {
@@ -3043,12 +3048,6 @@ class ClaudeAgentSession implements AgentSession {
       }
     };
 
-    for (let idx = this.persistedHistory.length - 1; idx >= 0; idx -= 1) {
-      const entry = this.persistedHistory[idx];
-      if (entry?.item.type === "user_message") {
-        pushUnique(entry.item.messageId);
-      }
-    }
     for (let idx = this.userMessageIds.length - 1; idx >= 0; idx -= 1) {
       pushUnique(this.userMessageIds[idx]);
     }
@@ -3063,14 +3062,14 @@ class ClaudeAgentSession implements AgentSession {
     this.persistence = null;
     this.cachedRuntimeInfo = null;
     this.queryRestartNeeded = true;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
+    this.savedHistory = null;
     this.historyPending = false;
     this.userMessageIds = [];
     this.emittedUserMessageIds.clear();
     this.rewindTurnAnchors.length = 0;
+    this.savedTurnReplyId = null;
     this.taskState.reset();
-    await this.loadPersistedHistory(sessionId);
+    await this.openSavedHistory(sessionId);
     if (oldSessionId && oldSessionId !== sessionId) {
       this.dispatchEvents([
         {
@@ -3094,12 +3093,12 @@ class ClaudeAgentSession implements AgentSession {
     this.persistence = null;
     this.cachedRuntimeInfo = null;
     this.queryRestartNeeded = true;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
+    this.savedHistory = null;
     this.historyPending = false;
     this.userMessageIds = [];
     this.emittedUserMessageIds.clear();
     this.rewindTurnAnchors.length = 0;
+    this.savedTurnReplyId = null;
     this.taskState.reset();
   }
 
@@ -3146,6 +3145,25 @@ class ClaudeAgentSession implements AgentSession {
       anchor.assistantMessageId = assistantMessageId;
       return;
     }
+    this.savedTurnReplyId = assistantMessageId;
+  }
+
+  /** Puts the saved conversation's prompts in front of the ones sent since it was opened. */
+  private async restoreRewindAnchors(): Promise<void> {
+    const history = this.savedHistory;
+    if (!history || this.rewindAnchorsRestored) return;
+    const saved = await history.rewindAnchors();
+    if (this.savedHistory !== history || this.rewindAnchorsRestored) return;
+    this.rewindAnchorsRestored = true;
+    const lastSaved = saved.at(-1);
+    if (lastSaved && this.savedTurnReplyId) lastSaved.assistantMessageId = this.savedTurnReplyId;
+    const live = this.rewindTurnAnchors.splice(0);
+    const savedIds = new Set(saved.map((anchor) => anchor.userMessageId));
+    this.rewindTurnAnchors.push(
+      ...saved,
+      ...live.filter((anchor) => !savedIds.has(anchor.userMessageId)),
+    );
+    this.userMessageIds = [...savedIds, ...this.userMessageIds.filter((id) => !savedIds.has(id))];
   }
 
   private rememberTranscriptProgress(message: SDKMessage, messageId: string | null): void {
@@ -4171,8 +4189,7 @@ class ClaudeAgentSession implements AgentSession {
       this.input = null;
     }
     this.persistence = null;
-    this.persistedHistory = [];
-    this.persistedProviderSubagentEvents = [];
+    this.savedHistory = null;
     this.historyPending = false;
     this.cachedRuntimeInfo = null;
     this.queryRestartNeeded = false;
@@ -5070,171 +5087,83 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
-  async loadPersistedHistory(sessionId: string): Promise<void> {
-    let historyPath: string | null = null;
+  /** Finds the saved conversation. Nothing in it is read until something asks for it. */
+  async openSavedHistory(sessionId: string): Promise<void> {
+    this.taskState.reset();
+    this.savedTasksRestored = false;
+    this.savedToolCallsRestored = false;
+    this.rewindAnchorsRestored = false;
+    let transcriptPath: string | null = null;
+    let size: number | null = null;
     try {
-      this.taskState.reset();
-      historyPath = this.resolveHistoryPath(sessionId);
-      if (!historyPath || !fs.existsSync(historyPath)) {
-        this.logger.info(
-          { sessionId, cwd: this.config.cwd, historyPath },
-          "No Claude transcript to load history from",
-        );
-        return;
-      }
-      // Two passes over the parent transcript: its subagents are admitted by the Task calls in
-      // it, and its own notifications are routed by what those subagents turn out to own.
-      const replay = await this.ingestPersistedSidechains(historyPath);
-      await this.ingestPersistedHistory(historyPath, replay);
+      transcriptPath = this.resolveHistoryPath(sessionId);
+      size = transcriptPath ? await measureReadableFile(transcriptPath) : null;
     } catch (error) {
       this.logger.warn(
-        { err: error, sessionId, historyPath },
+        { err: error, sessionId, historyPath: transcriptPath },
         "Failed to load Claude history from transcript",
       );
-    }
-  }
-
-  private async ingestPersistedHistory(
-    historyPath: string,
-    replay: ClaudeReplayOwnership,
-  ): Promise<void> {
-    const timeline: PersistedTimelineEntry[] = [];
-    for await (const entry of readClaudeHistoryEntries(historyPath)) {
-      this.ingestPersistedHistoryEntry(entry, timeline, replay);
-    }
-
-    if (timeline.length > 0) {
-      this.persistedHistory = [...this.persistedHistory, ...timeline];
-      this.historyPending = true;
-    }
-  }
-
-  private async ingestPersistedSidechains(historyPath: string): Promise<ClaudeReplayOwnership> {
-    const parentFacts = new ClaudeParentFactsCollector();
-    const workflowLinks = new ClaudeWorkflowLinkCollector();
-    // Old Claude Code releases wrote subagents into the parent transcript.
-    const inlineEntriesByAgentId = new Map<string, ClaudeHistoryEntry[]>();
-    const userRecordIds = new Set<string>();
-    for await (const entry of readClaudeHistoryEntries(historyPath)) {
-      if (entry.isSidechain !== true) {
-        parentFacts.observe(entry);
-        workflowLinks.observe(entry);
-        if (entry.type === "user" && !entry.isQueuedPrompt && typeof entry.uuid === "string") {
-          userRecordIds.add(entry.uuid);
-        }
-      } else if (isClaudeSidechainEntry(entry)) {
-        // Replay only asks whether the result is there; its body repeats the tool_result block.
-        const kept = entry.toolUseResult ? { ...entry, toolUseResult: true } : entry;
-        const entries = inlineEntriesByAgentId.get(entry.agentId);
-        if (entries) entries.push(kept);
-        else inlineEntriesByAgentId.set(entry.agentId, [kept]);
-      }
-    }
-
-    const files = await findClaudeSidechainFiles(historyPath);
-    // Replay produces the same observations the live task protocol produces, then folds them
-    // with the same function, so identity and status are derived once for both paths.
-    const subagentReplay = await observeReplaySubagents({
-      subagents: listReplaySubagents(files, inlineEntriesByAgentId),
-      parent: parentFacts,
-      convertEntry: (entry) => this.convertHistoryEntry(entry),
-    });
-    const workflowObservations = await observeReplayWorkflows({
-      workflows: files.workflows,
-      links: workflowLinks,
-      readEntries: (runId) =>
-        readWorkflowHistoryEntries(files.workflowTranscriptPathsByRunId.get(runId) ?? []),
-      convertEntry: (entry) => this.convertHistoryEntry(entry),
-    });
-    const observations = [...subagentReplay.observations, ...workflowObservations];
-    const restoredProviderSubagentIds = new Set(
-      observations
-        .filter((observation) => observation.kind === "declared")
-        .map((observation) => observation.id),
-    );
-    const replay = {
-      restoredIds: restoredProviderSubagentIds,
-      toolOwners: subagentReplay.toolOwners,
-      userRecordIds,
-      subagentToolCalls: parentFacts.toolCalls,
-    };
-    if (observations.length === 0) return replay;
-
-    for (const event of foldSubagentObservations(observations)) {
-      this.persistedProviderSubagentEvents.push({
-        type: "provider_subagent",
-        provider: "claude",
-        event,
-      });
-    }
-    this.historyPending = true;
-    return replay;
-  }
-
-  private ingestPersistedHistoryEntry(
-    entry: ClaudeHistoryEntry,
-    timeline: PersistedTimelineEntry[],
-    replay: ClaudeReplayOwnership,
-  ): void {
-    if (entry.isSidechain) {
       return;
     }
-    if (entry.isQueuedPrompt && typeof entry.uuid === "string") {
-      if (replay.userRecordIds.has(entry.uuid)) return;
-      replay.userRecordIds.add(entry.uuid);
-    }
-    const notificationToolUseId = readTaskNotificationToolUseIdFromHistoryRecord(entry);
-    if (notificationToolUseId && replay.restoredIds.has(notificationToolUseId)) {
-      return;
-    }
-
-    const historyTimestamp = normalizeProviderReplayTimestamp(entry.timestamp);
-    const notificationOwner = notificationToolUseId
-      ? replay.toolOwners.get(notificationToolUseId)
-      : undefined;
-    if (notificationOwner) {
-      for (const item of this.convertHistoryEntry(entry)) {
-        this.persistedProviderSubagentEvents.push({
-          type: "provider_subagent",
-          provider: "claude",
-          event: {
-            type: "timeline",
-            id: notificationOwner,
-            item,
-            timestamp: historyTimestamp ?? undefined,
-          },
-        });
-      }
-      return;
-    }
-    const taskSnapshot = this.taskState.observe(entry);
-    const items = [
-      ...(taskSnapshot ? [taskSnapshot] : []),
-      ...this.convertHistoryEntry(entry).map((item) =>
-        labelReplayedSubagentCard(item, replay.subagentToolCalls),
-      ),
-    ];
-    const isVisibleUserEntry =
-      entry.type === "user" &&
-      typeof entry.uuid === "string" &&
-      !isSyntheticHistoryUserEntry(entry) &&
-      !isToolResultUserEntry(entry);
-    if (isVisibleUserEntry && typeof entry.uuid === "string") {
-      this.rememberUserMessageId(entry.uuid);
-      this.rememberRewindUserAnchor(entry.uuid);
-    }
-    if (entry.type === "assistant" && typeof entry.uuid === "string") {
-      this.rememberRewindAssistantAnchor(entry.uuid);
-    }
-
-    if (items.length > 0) {
-      timeline.push(
-        ...items.map((item) => ({
-          item,
-          timestamp: historyTimestamp ?? undefined,
-        })),
+    if (!transcriptPath || size === null) {
+      this.logger.info(
+        { sessionId, cwd: this.config.cwd, historyPath: transcriptPath },
+        "No Claude transcript to load history from",
       );
+      return;
     }
+    this.savedHistory = new ClaudeSessionHistory({
+      transcriptPath,
+      size,
+      createConverter: () => this.createHistoryConverter(),
+      onEndConverted: (openToolCalls) => this.restoreOpenToolCalls(openToolCalls),
+      isPrompt: (entry) =>
+        entry.type === "user" &&
+        typeof entry.uuid === "string" &&
+        !isSyntheticHistoryUserEntry(entry) &&
+        !isToolResultUserEntry(entry),
+      isToolResult: isToolResultUserEntry,
+      labelSubagentCard: labelReplayedSubagentCard,
+    });
+    this.historyPending = true;
+  }
+
+  /** The next task update changes the saved list, so the list has to be there first. */
+  private async restoreSavedTasks(history: ClaudeSessionHistory<ToolUseCacheEntry>): Promise<void> {
+    this.savedTasksRestored = true;
+    try {
+      await history.replayTasks(this.taskState);
+    } catch (error) {
+      this.logger.warn({ err: error }, "Failed to restore the saved Claude task list");
+    }
+  }
+
+  /** Calls the saved conversation never finished. The next turn to end cancels them. */
+  private restoreOpenToolCalls(calls: ReadonlyMap<string, ToolUseCacheEntry>): void {
+    if (this.savedToolCallsRestored) return;
+    this.savedToolCallsRestored = true;
+    for (const [id, call] of calls) if (!this.toolUseCache.has(id)) this.toolUseCache.set(id, call);
+  }
+
+  /**
+   * Converts saved records with their own memory of tool calls, so that reading an old page cannot
+   * disturb the calls of a running turn. Conversion is synchronous, so the swap is never seen.
+   */
+  private createHistoryConverter(): ClaudeHistoryConverter<ToolUseCacheEntry> {
+    const openToolCalls = new Map<string, ToolUseCacheEntry>();
+    const handbackIds = new Set<string>();
+    const convert = (entry: ClaudeHistoryEntry): AgentTimelineItem[] => {
+      const live = { calls: this.toolUseCache, handbackIds: this.subagentHandbackIds };
+      this.toolUseCache = openToolCalls;
+      this.subagentHandbackIds = handbackIds;
+      try {
+        return this.convertHistoryEntry(entry);
+      } finally {
+        this.toolUseCache = live.calls;
+        this.subagentHandbackIds = live.handbackIds;
+      }
+    };
+    return { convert, openToolCalls };
   }
 
   private resolveHistoryPath(sessionId: string): string | null {
@@ -5976,58 +5905,6 @@ function labelReplayedSubagentCard(
   const facts = subagentToolCalls.get(item.callId);
   if (!facts) return item;
   return { ...item, detail: buildClaudeSubagentCardDetail(facts) };
-}
-
-async function* readSidechainHistoryEntries(
-  inlineEntries: readonly ClaudeHistoryEntry[],
-  transcriptPaths: readonly string[],
-  parentFacts: ClaudeParentFactsCollector,
-): AsyncGenerator<ClaudeHistoryEntry> {
-  for (const entry of inlineEntries) {
-    parentFacts.observe(entry);
-    yield entry;
-  }
-  for (const transcriptPath of transcriptPaths) {
-    for await (const entry of readClaudeHistoryEntries(transcriptPath)) {
-      if (!isClaudeSidechainEntry(entry)) continue;
-      parentFacts.observe(entry);
-      yield entry;
-    }
-  }
-}
-
-function listReplaySubagents(
-  files: ClaudeSidechainFiles,
-  inlineEntriesByAgentId: ReadonlyMap<string, ClaudeHistoryEntry[]>,
-): ClaudeReplaySubagentInput[] {
-  const agentIds = new Set([
-    ...inlineEntriesByAgentId.keys(),
-    ...files.transcriptPathsByAgentId.keys(),
-  ]);
-  return [...agentIds].map((agentId) => {
-    const parentFacts = new ClaudeParentFactsCollector();
-    return {
-      agentId,
-      meta: files.metaByAgentId.get(agentId) ?? null,
-      entries: readSidechainHistoryEntries(
-        inlineEntriesByAgentId.get(agentId) ?? [],
-        files.transcriptPathsByAgentId.get(agentId) ?? [],
-        parentFacts,
-      ),
-      parentFacts,
-    };
-  });
-}
-
-async function* readWorkflowHistoryEntries(
-  transcriptPaths: readonly string[],
-): AsyncGenerator<ClaudeHistoryEntry> {
-  for (const transcriptPath of transcriptPaths) {
-    for await (const entry of readClaudeHistoryEntries(transcriptPath)) {
-      // A workflow agent's prompt is the workflow script's, not something the user wrote.
-      if (entry.type !== "user" || isToolResultUserEntry(entry)) yield entry;
-    }
-  }
 }
 
 function mapAssistantHistoryBlocksWithMessageId(

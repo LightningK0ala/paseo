@@ -23,7 +23,6 @@ import {
   toAgentPayload,
 } from "../agent-projections.js";
 import { curateAgentActivity } from "../activity-curator.js";
-import { selectItemsByProjectedLimit } from "../timeline-projection.js";
 import type { AgentStorage } from "../agent-storage.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
 import { isStoredAgentProviderAvailable } from "../../persistence-hooks.js";
@@ -3116,22 +3115,18 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         agentStorage,
         logger: childLogger,
       });
-      const timeline = agentManager.getTimeline(agentId);
-      const snapshot = agentManager.getAgent(agentId);
-
-      const selection = selectItemsByProjectedLimit({
-        items: timeline,
+      const page = await agentManager.readTimeline(agentId, {
         direction: "tail",
         limit: limit ?? 0,
       });
-      const curatedContent = curateAgentActivity(selection.items);
-      const { totalProjected, shownProjected } = selection;
+      const snapshot = agentManager.getAgent(agentId);
+      const items = page.rows.map((row) => row.item);
+      const curatedContent = curateAgentActivity(items);
 
-      const noun = totalProjected === 1 ? "activity" : "activities";
-      const countHeader =
-        limit && shownProjected < totalProjected
-          ? `Showing ${shownProjected} of ${totalProjected} ${noun} (limited to ${limit})`
-          : `Showing all ${totalProjected} ${noun}`;
+      const noun = items.length === 1 ? "activity" : "activities";
+      const countHeader = page.hasOlder
+        ? `Showing the latest ${items.length} ${noun} (limited to ${limit})`
+        : `Showing all ${items.length} ${noun}`;
 
       const contentWithCount = `${countHeader}\n\n${curatedContent}`;
 
@@ -3139,7 +3134,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
         content: [],
         structuredContent: ensureValidJson({
           agentId,
-          updateCount: timeline.length,
+          updateCount: items.length,
           currentModeId: snapshot?.currentModeId ?? null,
           content: contentWithCount,
         }),

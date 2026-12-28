@@ -12,6 +12,8 @@ import { z } from "zod";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer } from "./mcp-server.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
+import { InMemoryAgentTimelineStore } from "./agent-timeline-store.js";
+import type { AgentTimelineFetchOptions } from "./agent-timeline-store-types.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import type {
@@ -20,6 +22,7 @@ import type {
   AgentPromptInput,
   AgentProvider,
   AgentRunResult,
+  AgentTimelineItem,
   AgentSession,
   AgentStreamEvent,
   ProviderSnapshotEntry,
@@ -234,6 +237,7 @@ function buildAgentManagerSpies() {
     getAgent: vi.fn(),
     listAgents: vi.fn().mockReturnValue([]),
     getTimeline: vi.fn().mockReturnValue([]),
+    readTimeline: vi.fn(),
     getLastAssistantMessage: vi.fn().mockResolvedValue(null),
     resumeAgentFromPersistence: vi.fn(),
     hydrateTimelineFromProvider: vi.fn().mockResolvedValue(undefined),
@@ -261,6 +265,14 @@ function buildAgentStorageSpies() {
     list: vi.fn().mockResolvedValue([]),
     remove: vi.fn(),
   };
+}
+
+function serveTimeline(spies: TestDeps["spies"], items: AgentTimelineItem[]): void {
+  const timeline = new InMemoryAgentTimelineStore();
+  timeline.initialize("agent", { items });
+  spies.agentManager.readTimeline.mockImplementation(
+    (_agentId: string, options?: AgentTimelineFetchOptions) => timeline.read("agent", options),
+  );
 }
 
 function createTestDeps(): TestDeps {
@@ -6378,13 +6390,7 @@ describe("agent snapshot MCP serialization", () => {
       .mockReturnValue(snapshot);
     spies.agentStorage.get.mockResolvedValue(record);
     spies.agentManager.resumeAgentFromPersistence.mockResolvedValue(snapshot);
-    spies.agentManager.getTimeline.mockReturnValue([
-      {
-        kind: "status",
-        timestamp: "2026-04-11T00:00:00.000Z",
-        text: "Agent resumed",
-      },
-    ]);
+    serveTimeline(spies, [{ type: "assistant_message", text: "Agent resumed" }]);
 
     const server = await createAgentMcpServer({
       agentManager,
@@ -6413,7 +6419,7 @@ describe("agent snapshot MCP serialization", () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const snapshot = createManagedAgent({ id: "live-activity-agent", currentModeId: "default" });
     spies.agentManager.getAgent.mockReturnValue(snapshot);
-    spies.agentManager.getTimeline.mockReturnValue([
+    serveTimeline(spies, [
       { type: "user_message", text: "Say hi" },
       { type: "assistant_message", text: "Hello " },
       { type: "assistant_message", text: "world" },
@@ -6440,7 +6446,7 @@ describe("agent snapshot MCP serialization", () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const snapshot = createManagedAgent({ id: "live-activity-agent-2", currentModeId: "default" });
     spies.agentManager.getAgent.mockReturnValue(snapshot);
-    spies.agentManager.getTimeline.mockReturnValue([
+    serveTimeline(spies, [
       { type: "user_message", text: "u1" },
       { type: "assistant_message", text: "first " },
       { type: "assistant_message", text: "answer" },

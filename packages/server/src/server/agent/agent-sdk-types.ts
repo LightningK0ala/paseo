@@ -1,3 +1,4 @@
+import type { AgentHistory } from "./agent-history-source.js";
 import type {
   AgentFeature,
   AgentFeatureSelect,
@@ -675,6 +676,11 @@ export interface AgentSession {
   steerActiveTurn?(prompt: AgentPromptInput, options: SteerActiveTurnOptions): Promise<SteerResult>;
   subscribe(callback: (event: AgentStreamEvent) => void): () => void;
   streamHistory(): AsyncGenerator<AgentStreamEvent>;
+  /**
+   * The saved conversation, for providers that can read it a page at a time. The manager then
+   * uses it instead of `streamHistory`. Null when the session has nothing saved.
+   */
+  readonly savedHistory?: AgentHistory | null;
   getRuntimeInfo(): Promise<AgentRuntimeInfo>;
   getAvailableModes(): Promise<AgentMode[]>;
   getCurrentMode(): Promise<string | null>;

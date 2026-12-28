@@ -33,7 +33,10 @@ export async function importSessionFromPersistence(input: {
   const persistence =
     input.persistence ?? buildImportPersistenceHandle(input.provider, input.request, storedConfig);
   const session = await input.resumeSession(persistence, config, input.context.launchContext);
-  const history = await collectImportedHistory(session.streamHistory());
+  // A saved history is read a page at a time once the chat is registered.
+  const history = session.savedHistory
+    ? { timeline: [], providerSubagentEvents: [] }
+    : await collectImportedHistory(session.streamHistory());
 
   return {
     session,

@@ -454,6 +454,9 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     startTurn: (prompt, options) => inner.startTurn(prompt, options),
     steerActiveTurn: inner.steerActiveTurn?.bind(inner),
     subscribe: (callback) => inner.subscribe((event) => callback(mapStreamEvent(provider, event))),
+    get savedHistory() {
+      return inner.savedHistory;
+    },
     async *streamHistory() {
       for await (const event of inner.streamHistory()) {
         yield mapStreamEvent(provider, event);

@@ -48,7 +48,7 @@ const SKIPPED_RECORD_PREFIXES = [
   "file-history-snapshot",
 ].map((type) => Buffer.from(`{"type":"${type}"`));
 
-function isSkippedRecord(line: Buffer): boolean {
+export function isSkippedRecord(line: Buffer): boolean {
   return SKIPPED_RECORD_PREFIXES.some(
     (prefix) => line.length >= prefix.length && prefix.equals(line.subarray(0, prefix.length)),
   );
@@ -83,7 +83,7 @@ function readQueuedPrompt(record: Record<string, unknown>): ClaudeHistoryEntry |
   };
 }
 
-function parseHistoryLine(line: Buffer): ClaudeHistoryEntry | null {
+export function parseHistoryLine(line: Buffer): ClaudeHistoryEntry | null {
   if (isSkippedRecord(line)) return null;
   try {
     const text = line.toString("utf8").trim();
@@ -95,16 +95,27 @@ function parseHistoryLine(line: Buffer): ClaudeHistoryEntry | null {
   }
 }
 
-/** Every record of a transcript, in file order. Reading a chunk yields to the event loop. */
-export async function* readClaudeHistoryEntries(
+export interface ClaudeTranscriptLine {
+  /** Offset of the line's first byte. */
+  start: number;
+  line: Buffer;
+}
+
+/** The lines on bytes [start, end), without parsing them. Reading a chunk yields to the event loop. */
+export async function* readTranscriptLines(
   transcriptPath: string,
-): AsyncGenerator<ClaudeHistoryEntry> {
+  range: { start?: number; end?: number } = {},
+): AsyncGenerator<ClaudeTranscriptLine> {
   const file = await fs.promises.open(transcriptPath, "r");
   try {
+    const rangeEnd = range.end ?? Number.POSITIVE_INFINITY;
+    let position = range.start ?? 0;
+    let lineStart = position;
     let partialLine: Buffer[] = [];
-    for (;;) {
+    while (position < rangeEnd) {
       const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-      const { bytesRead } = await file.read(chunk, 0, READ_CHUNK_BYTES, null);
+      const length = Math.min(READ_CHUNK_BYTES, rangeEnd - position);
+      const { bytesRead } = await file.read(chunk, 0, length, position);
       if (bytesRead === 0) break;
 
       let start = 0;
@@ -114,16 +125,26 @@ export async function* readClaudeHistoryEntries(
         const rest = chunk.subarray(start, end);
         const line = partialLine.length > 0 ? Buffer.concat([...partialLine, rest]) : rest;
         partialLine = [];
+        yield { start: lineStart, line };
         start = end + 1;
-        const entry = parseHistoryLine(line);
-        if (entry) yield entry;
+        lineStart = position + start;
       }
       if (start < bytesRead) partialLine.push(chunk.subarray(start, bytesRead));
+      position += bytesRead;
     }
-    const entry = partialLine.length > 0 ? parseHistoryLine(Buffer.concat(partialLine)) : null;
-    if (entry) yield entry;
+    if (partialLine.length > 0) yield { start: lineStart, line: Buffer.concat(partialLine) };
   } finally {
     await file.close();
+  }
+}
+
+/** Every record of a transcript, in file order. */
+export async function* readClaudeHistoryEntries(
+  transcriptPath: string,
+): AsyncGenerator<ClaudeHistoryEntry> {
+  for await (const { line } of readTranscriptLines(transcriptPath)) {
+    const entry = parseHistoryLine(line);
+    if (entry) yield entry;
   }
 }
 

@@ -10,6 +10,15 @@ then replaces the previous tool state or merges into the current text item. Inte
 are never retained for history or catch-up. Provider history is the durable transcript authority
 and rebuilds the projection when an agent resumes.
 
+A provider that sets `AgentSession.savedHistory` is not rebuilt whole. The daemon holds the last page
+of the saved conversation and the live rows after it, and reads older pages from the provider's
+storage each time they are asked for, so opening a chat costs the same however long it is. Sequence
+numbers then come from the provider and are far apart: Claude's are byte positions in the
+transcript. Clients must treat a sequence number as a cursor and never as a count.
+`AgentManager.fetchTimeline` and `getTimeline` see only the rows in memory; use `readTimeline` or
+`getTimelineRows` for anything about the whole chat. Whole-chat reads (search, the prompt list,
+forking) take seconds on a chat of hundreds of megabytes, so nothing may do one on open.
+
 The invariants are:
 
 > A continuously subscribed client applies every committed row in order. Opening or resuming an
