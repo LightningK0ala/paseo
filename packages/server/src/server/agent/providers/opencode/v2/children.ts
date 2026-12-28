@@ -6,14 +6,9 @@ import type { AgentStreamEvent } from "../../../agent-sdk-types.js";
 
 import type { ProviderSubagentInputEvent } from "../../../provider-subagents/store.js";
 
-import {
-  type HistoryNotice,
-  lastTurn,
-  newestMessageId,
-  OpenCodeHistorySource,
-  unsettledMessages,
-} from "./history.js";
-import type { AgentHistory } from "../../../agent-history-source.js";
+import type { HistoryNotice } from "../../../cursor-history-source.js";
+import { lastTurn, newestMessageId, openCodeHistorySource, unsettledMessages } from "./history.js";
+import type { AgentHistory, AgentHistorySource } from "../../../agent-history-source.js";
 
 import type { V2Api } from "./api.js";
 interface ChildrenOptions {
@@ -58,7 +53,7 @@ function describeChild(
 }
 
 export class OpenCodeHistory implements AgentHistory {
-  readonly conversation: OpenCodeHistorySource;
+  readonly conversation: AgentHistorySource;
   // What a child adds after it was listed arrives live, so its saved conversation ends there.
   private readonly newestIds = new Map<string, string>();
 
@@ -67,7 +62,7 @@ export class OpenCodeHistory implements AgentHistory {
     private readonly rootID: string,
     notices: HistoryNotice[],
   ) {
-    this.conversation = new OpenCodeHistorySource(() => this.connect(), rootID, { notices });
+    this.conversation = openCodeHistorySource(() => this.connect(), rootID, { notices });
   }
 
   continueThrough(next: AgentHistory): void {
@@ -92,9 +87,9 @@ export class OpenCodeHistory implements AgentHistory {
     return events;
   }
 
-  async subagentConversation(id: string): Promise<OpenCodeHistorySource | null> {
+  async subagentConversation(id: string): Promise<AgentHistorySource | null> {
     const newestId = this.newestIds.get(id);
-    return newestId ? new OpenCodeHistorySource(() => this.connect(), id, { newestId }) : null;
+    return newestId ? openCodeHistorySource(() => this.connect(), id, { newestId }) : null;
   }
 }
 export class SessionChildren {

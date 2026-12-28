@@ -20,6 +20,7 @@ import type {
   SteerResult,
 } from "../../../agent-sdk-types.js";
 import type { AgentHistory } from "../../../agent-history-source.js";
+import type { HistoryNotice } from "../../../cursor-history-source.js";
 
 import { toDiagnosticErrorMessage } from "../../diagnostic-utils.js";
 
@@ -34,7 +35,7 @@ import { modelRef, modesFromV2 } from "./mapping.js";
 import { V2_CAPABILITIES } from "./capabilities.js";
 import { features } from "./configuration.js";
 import { commands } from "./commands.js";
-import { type HistoryNotice, lastTurn, messages, unsettledMessages } from "./history.js";
+import { lastTurn, messages, unsettledMessages } from "./history.js";
 import { SessionPermissions } from "./permissions.js";
 import { SessionUsage } from "./usage.js";
 

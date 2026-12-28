@@ -8,7 +8,7 @@ import type { AgentClient, AgentSession, AgentStreamEvent } from "../../../agent
 import { withOpenCodeRuntimeNotice } from "../runtime-notice.js";
 import { V2Harness } from "../test-utils/v2-harness.js";
 import { OpenCodeV2AgentClient } from "./agent.js";
-import { OpenCodeHistorySource } from "./history.js";
+import { openCodeHistorySource } from "./history.js";
 
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>;
 type Part = Assistant["content"][number];
@@ -80,7 +80,7 @@ function longConversation(): SessionMessageInfo[] {
 
 const describeRow = ({ item }: AgentHistoryRow) => JSON.stringify(item);
 const source = (harness: V2Harness) =>
-  new OpenCodeHistorySource(async () => harness.api, harness.info.id);
+  openCodeHistorySource(async () => harness.api, harness.info.id);
 
 async function open(harness: V2Harness) {
   const client = new OpenCodeV2AgentClient({
