@@ -1,7 +1,8 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 
-export const LIVE_HISTORY_FETCH_TIMEOUT_MS = 2_000;
+/** The host reads a saved chat from disk, which takes seconds for the largest ones. */
+export const LIVE_HISTORY_FETCH_TIMEOUT_MS = 30_000;
 
 interface FetchProjectedTimelineItemsInput {
   client: DaemonClient;
