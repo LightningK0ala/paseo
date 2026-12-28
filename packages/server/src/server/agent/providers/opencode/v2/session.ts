@@ -1,9 +1,9 @@
-import { SessionChildren } from "./children.js";
+import { savedSubagents, SessionChildren } from "./children.js";
 import { SessionTurns } from "./turns.js";
 import { V2Timeline } from "./timeline.js";
 import { waitForLocationReady, awaitPaseoPlugin } from "./readiness.js";
 
-import type { SessionInfo, SessionMessageInfo } from "@opencode/client";
+import type { SessionInfo } from "@opencode/client";
 
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
@@ -19,6 +19,7 @@ import type {
   SteerActiveTurnOptions,
   SteerResult,
 } from "../../../agent-sdk-types.js";
+import type { AgentHistory } from "../../../agent-history-source.js";
 
 import { toDiagnosticErrorMessage } from "../../diagnostic-utils.js";
 
@@ -33,7 +34,13 @@ import { modelRef, modesFromV2 } from "./mapping.js";
 import { V2_CAPABILITIES } from "./capabilities.js";
 import { features } from "./configuration.js";
 import { commands } from "./commands.js";
-import { messages } from "./history.js";
+import {
+  type HistoryNotice,
+  lastTurn,
+  messages,
+  OpenCodeHistorySource,
+  unsettledMessages,
+} from "./history.js";
 import { SessionPermissions } from "./permissions.js";
 import { SessionUsage } from "./usage.js";
 
@@ -56,7 +63,9 @@ export class OpenCodeV2Session implements AgentSession {
   private dirty = false;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
-  private history: SessionMessageInfo[] = [];
+  private opening = true;
+  /** Rows of Paseo's own that belong in the saved conversation, oldest first. */
+  historyNotices: HistoryNotice[] = [];
   private modes: AgentMode[] = [];
   constructor(
     private connection: V2Connection,
@@ -82,6 +91,7 @@ export class OpenCodeV2Session implements AgentSession {
       emit: (event) => this.emit(event),
       reconcilePermissions: (id) => this.permissions.reconcile(id),
       bindChild,
+      isOpening: () => this.opening,
     });
     this.turns = new SessionTurns({
       client: () => this.client,
@@ -91,7 +101,7 @@ export class OpenCodeV2Session implements AgentSession {
       emit: (event) => this.emit(event),
       reconcile: async () => {
         await this.reconcile();
-        return { info: this.info, history: this.history };
+        return { info: this.info, submittedOutput: this.timeline.submittedOutput };
       },
       reportReconciliationError: (error) =>
         this.logger.warn(
@@ -131,9 +141,10 @@ export class OpenCodeV2Session implements AgentSession {
     await this.configureConnection();
     const location = { directory: this.config.cwd };
     this.modes = modesFromV2((await this.client.agent.list({ location })).data);
-    this.timeline.messages(await messages(this.client, this.id));
+    this.timeline.startAfter(await lastTurn(this.client, this.id));
     await this.startStream();
     await this.children.reconcile(this.id);
+    this.opening = false;
   }
   private watchExit(connection: V2Connection) {
     void connection.exited.then((error) => {
@@ -257,6 +268,17 @@ export class OpenCodeV2Session implements AgentSession {
   }
   private emitTimeline(event: AgentStreamEvent) {
     this.emit({ ...event, ...(this.turns.id ? { turnId: this.turns.id } : {}) });
+  }
+  /** The conversation as it is saved now, so it has to be asked for again after a rewind. */
+  get savedHistory(): AgentHistory {
+    const connect = async () => {
+      await this.reconnectIfExited();
+      return this.client;
+    };
+    return {
+      conversation: new OpenCodeHistorySource(connect, this.id, { notices: this.historyNotices }),
+      ...savedSubagents(connect, this.id),
+    };
   }
   async *streamHistory() {
     await this.reconnectIfExited();
@@ -411,13 +433,13 @@ export class OpenCodeV2Session implements AgentSession {
     if (deniesOwnRequest) this.turns.requestDenied();
   }
   private async reconcileSnapshot() {
-    const [info, history] = await Promise.all([
+    const [info, unsettled] = await Promise.all([
       this.client.session.get({ sessionID: this.id }),
-      messages(this.client, this.id),
+      unsettledMessages(this.client, this.id, this.timeline),
     ]);
     this.info = info;
-    this.history = history;
-    for (const event of this.timeline.messages(history)) this.emitTimeline(event);
+    for (const event of this.timeline.messages(unsettled.messages, unsettled.after))
+      this.emitTimeline(event);
     await this.permissions.reconcile(this.id);
   }
   private async reconcile() {

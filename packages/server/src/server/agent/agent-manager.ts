@@ -4236,7 +4236,7 @@ export class AgentManager {
   ): Promise<void> {
     const { force = false, signal } = options ?? {};
     const page = await this.logHistoryLoad(
-      { agentId: agent.id, provider: agent.provider, historyBytes: history.conversation.endSeq },
+      { agentId: agent.id, provider: agent.provider, historyBytes: history.conversation.sizeBytes },
       () => readLatestSavedPage(history.conversation),
     );
     signal?.throwIfAborted();

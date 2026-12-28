@@ -12,6 +12,19 @@ function unexpected(): never {
   throw new Error("Unexpected OpenCode v2 test operation");
 }
 
+// Like the server: a cursor names the message it continues after, and a full page always has one.
+function pageOf(
+  history: SessionMessageInfo[],
+  input: Parameters<V2Api["message"]["list"]>[0],
+): Awaited<ReturnType<V2Api["message"]["list"]>> {
+  const [order, after] = input.cursor?.split(" ") ?? [input.order ?? "asc", null];
+  const ordered = order === "desc" ? history.toReversed() : history;
+  const start = after === null ? 0 : ordered.findIndex(({ id }) => id === after) + 1;
+  const data = structuredClone(ordered.slice(start, start + (input.limit ?? 50)));
+  const last = data.at(-1);
+  return { data, cursor: last ? { next: `${order} ${last.id}` } : {} };
+}
+
 export class V2Harness {
   readonly info: SessionInfo = {
     id: "session",
@@ -24,6 +37,8 @@ export class V2Harness {
     outcome: "succeeded",
   };
   readonly history: SessionMessageInfo[] = [];
+  readonly children: Array<{ info: SessionInfo; history: SessionMessageInfo[] }> = [];
+  messagesRead = 0;
   readonly creates: SessionCreateInput[] = [];
   readonly prompts: string[] = [];
   readonly environments: Array<{ sessionID: string; variables: Record<string, string> }> = [];
@@ -126,7 +141,10 @@ export class V2Harness {
     message: {
       list: async (input) => {
         if (input.cursor && input.order) throw new Error("cursor cannot be combined with order");
-        return { data: [...this.history], cursor: {} };
+        const child = this.children.find(({ info }) => info.id === input.sessionID);
+        const page = pageOf(child?.history ?? this.history, input);
+        this.messagesRead += page.data.length;
+        return page;
       },
     },
     permission: { list: async () => [], reply: unexpected },
@@ -136,8 +154,14 @@ export class V2Harness {
         this.creates.push(input);
         return this.info;
       },
-      get: async () => this.info,
-      list: async () => ({ data: [], cursor: {} }),
+      get: async (input) =>
+        this.children.find(({ info }) => info.id === input.sessionID)?.info ?? this.info,
+      list: async (input) => ({
+        data: this.children
+          .map(({ info }) => info)
+          .filter((info) => info.parentID === input?.parentID),
+        cursor: {},
+      }),
       active: async () => {
         this.activeReads += 1;
         return this.active ? { [this.info.id]: { type: "running" as const } } : {};

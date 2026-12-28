@@ -20,11 +20,11 @@ export function withOpenCodeRuntimeNotice(
   const notices = Notices.parse(previous?.metadata?.openCodeRuntimeNotices ?? []);
   const added = notices.at(-1)?.major !== major;
   if (added) notices.push({ major, timestamp: new Date().toISOString() });
-  const entries: ImportedTimelineEntry[] = notices.map(({ major: recordedMajor, timestamp }) => ({
+  const entries = notices.map(({ major: recordedMajor, timestamp }) => ({
     timestamp,
     item: {
-      type: "notification",
-      level: "info",
+      type: "notification" as const,
+      level: "info" as const,
       message: `This chat uses OpenCode v${recordedMajor}.`,
     },
   }));
@@ -32,6 +32,8 @@ export function withOpenCodeRuntimeNotice(
   const streamHistory = session.streamHistory.bind(session);
   return Object.assign(session, {
     initialTimeline: added ? entries.slice(-1) : [],
+    // For a session whose saved history is read a page at a time.
+    historyNotices: entries,
     describePersistence() {
       const handle = describePersistence();
       return (

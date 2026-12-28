@@ -1,5 +1,5 @@
 import { structuredOutput } from "./structured-output.js";
-import type { OpenCodeEvent, SessionInfo, SessionMessageInfo } from "@opencode/client";
+import type { OpenCodeEvent, SessionInfo } from "@opencode/client";
 
 import { randomUUID } from "node:crypto";
 
@@ -41,7 +41,7 @@ function isExecutionEvent(event: { type: string }): event is ExecutionEvent {
 
 interface TurnSnapshot {
   info: SessionInfo;
-  history: SessionMessageInfo[];
+  submittedOutput: unknown;
 }
 interface TurnOptions {
   client(): V2Api;
@@ -281,8 +281,8 @@ export class SessionTurns {
       },
     });
   }
-  private finish(turn: Turn, { info, history }: TurnSnapshot, execution: ExecutionEvent) {
-    if (execution.type === "session.execution.succeeded") turn.output?.assert(history);
+  private finish(turn: Turn, { info, submittedOutput }: TurnSnapshot, execution: ExecutionEvent) {
+    if (execution.type === "session.execution.succeeded") turn.output?.assert(submittedOutput);
     this.release(turn);
     if (execution.type === "session.execution.interrupted")
       this.options.emit({

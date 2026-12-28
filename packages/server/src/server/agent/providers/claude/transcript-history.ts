@@ -114,6 +114,7 @@ interface Segment {
 
 export class ClaudeTranscriptHistory implements AgentHistorySource {
   readonly endSeq: number;
+  readonly sizeBytes: number;
   readonly readPrompts: AgentHistorySource["readPrompts"];
   private readonly trailing: ClaudeTranscriptRecord[];
 
@@ -124,6 +125,7 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
       entry,
     }));
     this.endSeq = options.size + this.trailing.length;
+    this.sizeBytes = options.size;
     const { findPromptRecords } = options;
     if (findPromptRecords) {
       this.readPrompts = ({ endSeq }) => this.readPromptRecords(findPromptRecords, endSeq);

@@ -34,6 +34,8 @@ export interface AgentHistoryPrompt {
 export interface AgentHistorySource {
   /** The last number the saved rows use. Live rows are numbered after it. */
   readonly endSeq: number;
+  /** How much is saved, for the log of history loads. Left out when that isn't known up front. */
+  readonly sizeBytes?: number;
   /**
    * At least `limit` rows up to and including `endSeq`, or all of them when `limit` is 0. When
    * `endSeq` falls inside a tool call, the page also carries the rows that complete it.

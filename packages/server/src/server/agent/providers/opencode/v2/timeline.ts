@@ -12,6 +12,26 @@ function textPartKey(messageID: string, part: "text" | "reasoning", ordinal: num
 export class V2Timeline {
   private readonly content = new Map<string, string>();
   private readonly streams = new Map<string, string>();
+  /** Messages that no longer change, each with the state of its turn after it. */
+  private readonly settled = new Map<string, TimelineState>();
+  /** Messages from before this belong to the saved history and are never emitted. */
+  private startsAt = 0;
+  private current = newTurnState(false);
+
+  /** What the latest turn submitted as its structured output. */
+  get submittedOutput(): unknown {
+    return this.current.submitted;
+  }
+
+  isSettled(message: SessionMessageInfo): boolean {
+    return this.settled.has(message.id) || message.time.created < this.startsAt;
+  }
+
+  /** Starts from a conversation's last messages, which its saved history already shows. */
+  startAfter(messages: SessionMessageInfo[]) {
+    this.startsAt = messages[0]?.time.created ?? 0;
+    this.messages(messages);
+  }
 
   resetStreams() {
     this.streams.clear();
@@ -44,9 +64,12 @@ export class V2Timeline {
     return { type: "timeline", provider: "opencode", item, timestamp: new Date().toISOString() };
   }
 
-  messages(messages: SessionMessageInfo[]): AgentStreamEvent[] {
+  /** `after` is the settled message these follow, when they don't start the conversation. */
+  messages(messages: SessionMessageInfo[], after: string | null = null): AgentStreamEvent[] {
     const events: AgentStreamEvent[] = [];
-    const state: TimelineState = { structured: false, accepted: false };
+    const before = after === null ? undefined : this.settled.get(after);
+    const state = before ? { ...before } : newTurnState(false);
+    let unsettled: string[] = [];
     for (const message of messages) {
       const timestamp = new Date(message.time.created).toISOString();
       const push = (item: AgentTimelineItem) =>
@@ -54,7 +77,15 @@ export class V2Timeline {
       if (message.type === "user") this.userMessage(message, state, push);
       else if (message.type === "assistant") this.assistantMessage(message, state, push);
       else if (message.type === "compaction") this.compactionMessage(message, push);
+      unsettled.push(message.id);
+      // An execution can still change any of its messages until it ends. Before that, a message
+      // counts as settled only when everything before it is, because refreshes stop there.
+      if (message.type === "idle" || (unsettled.length === 1 && isFinished(message))) {
+        for (const id of unsettled) this.settled.set(id, { ...state });
+        unsettled = [];
+      }
     }
+    this.current = state;
     return events;
   }
 
@@ -63,8 +94,7 @@ export class V2Timeline {
     state: TimelineState,
     push: (item: AgentTimelineItem) => void,
   ) {
-    state.structured = message.metadata?.paseoOutputSchema !== undefined;
-    state.accepted = false;
+    Object.assign(state, newTurnState(message.metadata?.paseoOutputSchema !== undefined));
     if (this.content.has(message.id)) return;
     this.content.set(message.id, message.text);
     const clientMessageId = message.metadata?.paseoClientMessageId;
@@ -110,10 +140,11 @@ export class V2Timeline {
     state: TimelineState,
     push: (item: AgentTimelineItem) => void,
   ) {
-    if (!state.structured || state.accepted || part.state.status !== "completed") return;
+    if (state.submitted !== undefined || part.state.status !== "completed") return;
     const value = part.state.metadata?.paseoStructuredOutput;
     if (value === undefined) return;
-    state.accepted = true;
+    state.submitted = value;
+    if (!state.structured) return;
     const key = `${messageID}:${partIndex}`;
     const text = JSON.stringify(value);
     if (this.content.get(key) === text) return;
@@ -175,7 +206,23 @@ export class V2Timeline {
 
 interface TimelineState {
   structured: boolean;
-  accepted: boolean;
+  submitted: unknown;
+}
+
+function newTurnState(structured: boolean): TimelineState {
+  return { structured, submitted: undefined };
+}
+
+function isFinished(message: SessionMessageInfo): boolean {
+  if (message.type === "compaction") return message.status !== "running";
+  if (message.type !== "assistant") return true;
+  return (
+    message.time.completed !== undefined &&
+    message.content.every(
+      (part) =>
+        part.type !== "tool" || part.state.status === "completed" || part.state.status === "error",
+    )
+  );
 }
 
 interface TextPartIdentity {
