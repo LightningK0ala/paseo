@@ -83,6 +83,10 @@ export class CodexAsyncQuestions {
     }
   }
 
+  get isEmpty(): boolean {
+    return this.records.size === 0;
+  }
+
   receive(item: unknown): AgentPermissionRequest | null {
     const parsed = ItemSchema.safeParse(item);
     if (!parsed.success || this.records.has(requestId(parsed.data.id))) return null;

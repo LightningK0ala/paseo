@@ -11,7 +11,7 @@ const APP_SERVER_FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
 const STDERR_BUFFER_LIMIT = 8192;
 // One history response can contain every tool output from an entire session.
 // Leave room for UTF-8 decoding and the parsed object graph alongside the bytes.
-const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
+export const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 
 interface JsonRpcRequest {
   id: number;
@@ -34,6 +34,15 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  maxResponseBytes?: number;
+}
+
+/** Only the request fails. The app-server and its other requests carry on. */
+export class CodexResponseTooLargeError extends Error {
+  constructor(readonly maxResponseBytes: number) {
+    super(`Codex sent more than ${Math.round(maxResponseBytes / 1024 / 1024)} MiB in one response`);
+    this.name = "CodexResponseTooLargeError";
+  }
 }
 
 export class CodexAppServerRpcError extends Error {
@@ -173,6 +182,7 @@ function readProviderTurnId(params: unknown): string | undefined {
 export class CodexAppServerClient {
   private readonly fragments: Buffer[] = [];
   private bufferedBytes = 0;
+  private skippingLine = false;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly requestHandlers = new Map<string, RequestHandler>();
   private notificationHandler: NotificationHandler | null = null;
@@ -216,7 +226,19 @@ export class CodexAppServerClient {
     while (start < chunk.length && !this.disposed) {
       const newline = chunk.indexOf(10, start);
       const end = newline === -1 ? chunk.length : newline;
+      if (this.skippingLine) {
+        this.skippingLine = newline === -1;
+        start = end + 1;
+        continue;
+      }
       this.bufferedBytes += end - start;
+      if (this.rejectTooLarge(chunk.subarray(start, end))) {
+        this.fragments.length = 0;
+        this.bufferedBytes = 0;
+        this.skippingLine = newline === -1;
+        start = end + 1;
+        continue;
+      }
       if (this.bufferedBytes > MAX_RESPONSE_BYTES) {
         const error = new Error(
           "Codex app-server response exceeded 128 MiB. The session is still on disk. Check large tool outputs before reopening it.",
@@ -233,6 +255,22 @@ export class CodexAppServerClient {
       start = newline + 1;
     }
   };
+
+  /** Fails the request being answered once its response is larger than it allows. */
+  private rejectTooLarge(fragment: Buffer): boolean {
+    const limits = Array.from(this.pending.values(), (request) => request.maxResponseBytes);
+    if (!limits.some((limit) => limit !== undefined && this.bufferedBytes > limit)) return false;
+    // A response this large starts with its id, and arrives in fragments long enough to hold it.
+    const head = (this.fragments[0] ?? fragment).toString("latin1", 0, 64);
+    const id = Number(/^\s*\{\s*"(?:jsonrpc":\s*"2\.0",\s*")?id":\s*(\d+)/.exec(head)?.[1]);
+    const request = this.pending.get(id);
+    const limit = request?.maxResponseBytes;
+    if (!request || limit === undefined || this.bufferedBytes <= limit) return false;
+    clearTimeout(request.timer);
+    this.pending.delete(id);
+    request.reject(new CodexResponseTooLargeError(limit));
+    return true;
+  }
 
   private readonly finishLine = (): void => {
     if (this.bufferedBytes === 0) return;
@@ -266,7 +304,12 @@ export class CodexAppServerClient {
     this.requestHandlers.set(method, handler);
   }
 
-  request(method: string, params?: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<unknown> {
+  request(
+    method: string,
+    params?: unknown,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    options: { maxResponseBytes?: number } = {},
+  ): Promise<unknown> {
     if (this.disposed) {
       return Promise.reject(new Error("Codex app-server client is closed"));
     }
@@ -279,7 +322,7 @@ export class CodexAppServerClient {
         this.pending.delete(id);
         reject(new Error(`Codex app-server request timed out for ${method}`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, ...options });
     });
   }
 

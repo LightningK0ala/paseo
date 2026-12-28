@@ -91,7 +91,11 @@ OpenCode adapters target v1.14.46 and v2.0.10. V2 rejects binaries older than th
 
 Use OpenCode v2 execution events to trigger turn completion, with active-state and durable-log reconciliation after admission, reconnect, and while a turn remains active. Do not use `session.wait`: a healthy turn exceeding Node's HTTP headers deadline produces a transport error while OpenCode keeps working. The live event feed has no replay, and shutdown interruption preserves the previous idle outcome, so the session snapshot alone cannot recover missed execution events. Quiet streams are healthy: v2 heartbeats are SSE comments, not application events.
 
-Read OpenCode v2 messages newest first and stop as soon as you can. A chat can hold tens of megabytes, and a turn refreshes after nearly every event. Refreshes stop at the newest message that can no longer change. OpenCode gives no message count, so the saved history numbers its rows back from a fixed number, and those numbers hold only as long as the source that gave them. The v1 path still reads whole conversations.
+Read OpenCode v2 messages newest first and stop as soon as you can. A chat can hold tens of megabytes, and a turn refreshes after nearly every event. Refreshes stop at the newest message that can no longer change. The v1 path still reads whole conversations.
+
+A provider that pages by cursor and gives no count uses `CursorHistorySource`. It numbers rows back from a fixed number, so the numbers hold only as long as the source that gave them.
+
+Resume a Codex thread with `excludeTurns` and page its items with `thread/items/list`. Reading a thread whole fails once the response passes 128 MiB. Codex answers `thread/items/list` with an error for a thread it has not indexed, and indexes one when it is first resumed, so probe after the resume. A thread or app-server without the method is read whole. Paging doesn't lower what Codex itself loads on resume: everything since the last compaction, which for a thread that was never compacted is all of it.
 
 V2.0.4 also removed the activation endpoint that gated a cold location, and a cold location registers its config-derived commands, skills, and providers asynchronously. Wait until `plugin.list` returns a populated inventory before reading the catalog or commands; an empty inventory means the location is still warming. Fail when the readiness deadline expires, including when an inventory request stalls.
 

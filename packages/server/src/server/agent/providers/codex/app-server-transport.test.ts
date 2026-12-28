@@ -5,7 +5,7 @@ import {
   createCodexAppServerChildProcess,
   createFakeCodexAppServer,
 } from "./test-utils/fake-app-server.js";
-import { CodexAppServerClient } from "./app-server-transport.js";
+import { CodexAppServerClient, CodexResponseTooLargeError } from "./app-server-transport.js";
 
 describe("Codex app-server transport", () => {
   test("decodes split UTF-8 and multiple frames from the same chunk", async () => {
@@ -35,6 +35,23 @@ describe("Codex app-server transport", () => {
     other.stdout.end('{"id":1,"result":"ready"}\n');
     await expect(ok).resolves.toBe("ready");
     await healthy.dispose();
+  });
+
+  test("fails only the request whose response is larger than it allows", async () => {
+    const child = createCodexAppServerChildProcess();
+    const client = new CodexAppServerClient(child, createTestLogger());
+    const options = { maxResponseBytes: 2 * 1024 * 1024 };
+    const page = expect(
+      client.request("thread/items/list", {}, 2000, options),
+    ).rejects.toBeInstanceOf(CodexResponseTooLargeError);
+    const other = client.request("model/list");
+    child.stdout.write('{"id":1,"result":"');
+    const block = Buffer.alloc(1024 * 1024, 120);
+    for (let i = 0; i < 4; i++) child.stdout.write(block);
+    child.stdout.write('"}\n{"id":2,"result":"still here"}\n');
+    await page;
+    await expect(other).resolves.toBe("still here");
+    await client.dispose();
   });
 
   test("ignores non-JSON stdout lines without dropping pending requests", async () => {

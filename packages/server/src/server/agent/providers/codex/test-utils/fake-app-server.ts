@@ -197,6 +197,10 @@ export function createFakeCodexAppServer(
       };
     },
     "thread/read": () => ({ thread: { turns: [] } }),
+    // An app-server from before it could page a thread.
+    "thread/items/list": () => ({
+      __jsonRpcError: { code: -32600, message: "Invalid request: unknown variant" },
+    }),
     ...handlers,
   };
   const messages: JsonObject[] = [];
