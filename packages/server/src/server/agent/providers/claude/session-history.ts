@@ -329,17 +329,31 @@ class ToolOwnerSearch {
   }
 }
 
+/** Shares one read between everybody who asks. One that failed is tried again by the next. */
+function readOnce<T>(read: () => Promise<T>): () => Promise<T> {
+  let shared: Promise<T> | null = null;
+  return () => {
+    shared ??= read().catch((error: unknown) => {
+      shared = null;
+      throw error;
+    });
+    return shared;
+  };
+}
+
 /**
  * A saved Claude session, read as it is looked at. Opening it reads the end of the parent
  * transcript; everything else is read when something asks for it.
  */
 export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
   readonly conversation: AgentHistorySource;
-  private factsRead: Promise<ClaudeTranscriptFacts> | null = null;
-  private sidechainsRead: Promise<ClaudeSidechains> | null = null;
-  private toolOwnerSearch: Promise<ToolOwnerSearch> | null = null;
+  private readonly facts: () => Promise<ClaudeTranscriptFacts>;
+  private readonly sidechains = readOnce(() => this.readSidechains());
+  private readonly toolOwnerSearch = readOnce(() => this.startToolOwnerSearch());
 
   constructor(private readonly options: ClaudeSessionHistoryOptions<ToolCall>) {
+    const { transcriptPath, size, isPrompt } = options;
+    this.facts = readOnce(() => scanTranscriptFacts(transcriptPath, size, isPrompt));
     this.conversation = new ClaudeTranscriptHistory({
       transcriptPath: options.transcriptPath,
       size: options.size,
@@ -396,12 +410,6 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
         );
       },
     });
-  }
-
-  private facts(): Promise<ClaudeTranscriptFacts> {
-    const { transcriptPath, size, isPrompt } = this.options;
-    this.factsRead ??= scanTranscriptFacts(transcriptPath, size, isPrompt);
-    return this.factsRead;
   }
 
   private async mapConversation(
@@ -503,11 +511,6 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
     return entries;
   }
 
-  private sidechains(): Promise<ClaudeSidechains> {
-    this.sidechainsRead ??= this.readSidechains();
-    return this.sidechainsRead;
-  }
-
   private async readSidechains(): Promise<ClaudeSidechains> {
     const { transcriptPath, isPrompt } = this.options;
     const facts = await this.facts();
@@ -568,8 +571,7 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
 
   /** The subagent that made a call the parent was notified about but did not make. */
   private async toolOwner(toolUseId: string, notifiedAt = Number.NaN): Promise<string | null> {
-    this.toolOwnerSearch ??= this.startToolOwnerSearch();
-    return (await this.toolOwnerSearch).find(toolUseId, notifiedAt);
+    return (await this.toolOwnerSearch()).find(toolUseId, notifiedAt);
   }
 
   private async startToolOwnerSearch(): Promise<ToolOwnerSearch> {
