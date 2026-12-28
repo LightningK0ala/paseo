@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { AgentManager } from "../agent-manager.js";
@@ -175,5 +175,120 @@ describe("AgentManager rewind", () => {
 
     historyGate.release();
     await rewind;
+  });
+});
+
+describe("using an agent while its rewind is still loading", () => {
+  /** A provider that switches to the forked session, then reads its history for as long as told. */
+  class SlowRewindSession extends FakeRewindSession {
+    sessionId = "session-before";
+    readonly prompts: string[] = [];
+    finishLoading: () => void = () => {};
+
+    override async revertConversation(input: { messageId: string }): Promise<void> {
+      await super.revertConversation(input);
+      await new Promise<void>((resolve) => {
+        this.finishLoading = resolve;
+      });
+      this.sessionId = "session-after";
+      this.history = [{ type: "user_message", text: "after", messageId: "message-1" }];
+    }
+
+    override describePersistence() {
+      return { provider: this.provider, sessionId: this.sessionId };
+    }
+
+    override async startTurn(prompt?: unknown): Promise<{ turnId: string }> {
+      this.prompts.push(String(prompt));
+      return super.startTurn();
+    }
+  }
+
+  class SlowRewindClient extends FakeRewindClient {
+    readonly resumedSessionIds: string[] = [];
+
+    override async resumeSession(handle?: { sessionId: string }): Promise<AgentSession> {
+      this.resumedSessionIds.push(handle?.sessionId ?? "");
+      return this.session;
+    }
+  }
+
+  async function startSlowRewind() {
+    const session = new SlowRewindSession();
+    const client = new SlowRewindClient(session);
+    const manager = new AgentManager({ clients: { claude: client }, logger: createTestLogger() });
+    const { id } = await manager.createAgent(
+      { provider: "claude", cwd: process.cwd() },
+      undefined,
+      {
+        workspaceId: undefined,
+      },
+    );
+    await manager.appendTimelineItem(id, { type: "assistant_message", text: "visible" });
+    const rewind = manager.rewind(id, "message-1", "conversation").then(
+      () => "completed",
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const texts = () =>
+      manager
+        .fetchTimeline(id, { limit: 0 })
+        .rows.map(({ item }) => ("text" in item ? item.text : item.type));
+    return { session, client, manager, id, rewind, texts };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("a prompt waits for the rewind and runs on the rewound conversation", async () => {
+    const { session, manager, id, rewind, texts } = await startSlowRewind();
+
+    // The turn starts when its stream is first read.
+    const turnStarted = manager.replaceAgentRun(id, "next prompt").then((run) => run.next());
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(session.prompts).toEqual([]);
+
+    session.finishLoading();
+    expect(await rewind).toBe("completed");
+    await turnStarted;
+
+    expect(session.prompts).toEqual(["next prompt"]);
+    expect(texts()[0]).toBe("after");
+  });
+
+  test("a reload waits for the rewind and reopens the rewound session", async () => {
+    const { session, client, manager, id, rewind, texts } = await startSlowRewind();
+
+    const reload = manager.reloadAgentSession(id);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(client.resumedSessionIds).toEqual([]);
+
+    session.finishLoading();
+    expect(await rewind).toBe("completed");
+    await reload;
+
+    expect(client.resumedSessionIds).toEqual(["session-after"]);
+    expect(texts()).toEqual(["after"]);
+  });
+
+  test("a stuck rewind is abandoned, and cannot replace the timeline later", async () => {
+    const { session, manager, id, rewind, texts } = await startSlowRewind();
+
+    // The turn starts when its stream is first read.
+    const turnStarted = manager.replaceAgentRun(id, "next prompt").then((run) => run.next());
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await rewind).toBe("Rewind did not finish in time");
+    await turnStarted;
+    expect(session.prompts).toEqual(["next prompt"]);
+
+    session.finishLoading();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(texts()[0]).toBe("visible");
   });
 });

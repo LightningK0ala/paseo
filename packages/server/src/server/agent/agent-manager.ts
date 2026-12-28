@@ -98,6 +98,9 @@ import { extractAttention } from "../persistence-hooks.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
 const INTERRUPT_SESSION_TIMEOUT_MS = 2_000;
+// A rewind rereads the whole conversation, which takes seconds for a long one. This only has to
+// tell a slow rewind from a stuck one.
+const REWIND_SETTLE_TIMEOUT_MS = 60_000;
 const IMPORTABLE_SESSION_LIST_TIMEOUT_MS = 90_000;
 const STORED_AGENT_CAPABILITIES: AgentCapabilityFlags = {
   supportsStreaming: false,
@@ -128,6 +131,14 @@ export class AgentManagerShuttingDownError extends Error {
     super("Agent manager is shutting down");
     this.name = "AgentManagerShuttingDownError";
   }
+}
+
+/** Settles with `operation`, or rejects as soon as `signal` aborts while it is still pending. */
+function rejectOnAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = new Promise<never>((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  return Promise.race([operation, aborted]);
 }
 
 export class AgentRunCancellationError extends Error {
@@ -253,6 +264,8 @@ interface HydrateTimelineOptions {
   force?: boolean;
   broadcast?: boolean | (() => boolean);
   broadcastTimeline?: boolean;
+  /** Aborting before the replay replaces the timeline leaves the timeline as it was. */
+  signal?: AbortSignal;
 }
 
 export type ImportablePersistedAgentQueryOptions = ListImportableSessionsOptions & {
@@ -294,7 +307,14 @@ export interface ProviderAvailability {
 interface AgentManagerRescueTimeouts {
   reloadSessionCloseMs?: number;
   interruptSessionMs?: number;
+  rewindSettleMs?: number;
 }
+
+const DEFAULT_RESCUE_TIMEOUTS: Required<AgentManagerRescueTimeouts> = {
+  reloadSessionCloseMs: RELOAD_SESSION_CLOSE_TIMEOUT_MS,
+  interruptSessionMs: INTERRUPT_SESSION_TIMEOUT_MS,
+  rewindSettleMs: REWIND_SETTLE_TIMEOUT_MS,
+};
 
 interface ProviderEnabledFlag {
   enabled: boolean;
@@ -756,6 +776,8 @@ export class AgentManager {
   private onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
+  /** Rewinds in progress, by the token of the run that locks their agent. */
+  private readonly rewindAborts = new Map<string, AbortController>();
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
   private acceptingAgentRegistrations = true;
 
@@ -772,12 +794,7 @@ export class AgentManager {
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
-    this.rescueTimeouts = {
-      reloadSessionCloseMs:
-        options.rescueTimeouts?.reloadSessionCloseMs ?? RELOAD_SESSION_CLOSE_TIMEOUT_MS,
-      interruptSessionMs:
-        options.rescueTimeouts?.interruptSessionMs ?? INTERRUPT_SESSION_TIMEOUT_MS,
-    };
+    this.rescueTimeouts = { ...DEFAULT_RESCUE_TIMEOUTS, ...options.rescueTimeouts };
     this.beforeSteerUnavailableFallback = options.beforeSteerUnavailableFallback;
     this.agentStreamCoalescer = new AgentStreamCoalescer({
       windowMs: options.agentStreamCoalesceWindowMs ?? AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
@@ -3027,6 +3044,11 @@ export class AgentManager {
     if (!run) {
       return { status: "not_running" };
     }
+    const rewindAbort = this.rewindAborts.get(run.token);
+    if (rewindAbort) {
+      await this.waitForRewind(agentId, run.settledPromise, rewindAbort);
+      return { status: "settled" };
+    }
 
     const interruptAcknowledged = await this.interruptSession(agent.session, agentId);
     const settlement = await this.waitWithTimeout({
@@ -3082,6 +3104,24 @@ export class AgentManager {
       this.emitState(agent);
     }
     return { status: "settled" };
+  }
+
+  /**
+   * A rewind replaces the session and the timeline, so nothing else may use the agent until it is
+   * done. It has no turn to interrupt. A stuck one is aborted, which releases the agent and keeps
+   * it from replacing the timeline later.
+   */
+  private async waitForRewind(
+    agentId: string,
+    settled: Promise<void>,
+    abort: AbortController,
+  ): Promise<void> {
+    const timeoutMs = this.rescueTimeouts.rewindSettleMs;
+    const result = await this.waitWithTimeout({ operation: settled, timeoutMs });
+    if (result === "completed") return;
+    this.logger.warn({ agentId, timeoutMs }, "Rewind did not finish in time, abandoning it");
+    abort.abort(new Error("Rewind did not finish in time"));
+    await settled;
   }
 
   private async cancelAgentRunBefore(
@@ -3162,29 +3202,15 @@ export class AgentManager {
     }
 
     const lock = this.runs.createPendingRun(agentId);
+    const abort = new AbortController();
+    const { signal } = abort;
+    this.rewindAborts.set(lock.token, abort);
     try {
       this.logger.info(
         { agentId, provider: agent.provider, messageId, mode },
         "agent.rewind.start",
       );
-      await invokeRewindCapability(agent.session, { messageId: providerMessageId, mode });
-      if (mode !== "files") {
-        await this.hydrateTimelineFromProvider(agentId, {
-          force: true,
-          broadcast: true,
-          broadcastTimeline: false,
-        });
-        this.dispatch({
-          type: "timeline_replacement",
-          agentId,
-          epoch: this.timelineStore.getEpoch(agentId),
-        });
-      }
-      // Rewind stages provider events under the run lock; publish its final state directly.
-      this.refreshSessionPersistence(agent);
-      await this.refreshSessionState(agent, { emit: false });
-      await this.persistSnapshot(agent);
-      this.emitState(agent, { persist: false });
+      await rejectOnAbort(this.performRewind(agent, providerMessageId, mode, signal), signal);
       this.logger.info(
         { agentId, provider: agent.provider, messageId, mode },
         "agent.rewind.complete",
@@ -3196,8 +3222,40 @@ export class AgentManager {
       );
       throw error;
     } finally {
+      this.rewindAborts.delete(lock.token);
       this.runs.settleForegroundRun(agentId, lock.token);
     }
+  }
+
+  private async performRewind(
+    agent: ActiveManagedAgent,
+    messageId: string,
+    mode: RewindMode,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const agentId = agent.id;
+    await invokeRewindCapability(agent.session, { messageId, mode, signal });
+    signal.throwIfAborted();
+    if (mode !== "files") {
+      await this.hydrateTimelineFromProvider(agentId, {
+        force: true,
+        broadcast: true,
+        broadcastTimeline: false,
+        signal,
+      });
+      this.dispatch({
+        type: "timeline_replacement",
+        agentId,
+        epoch: this.timelineStore.getEpoch(agentId),
+      });
+    }
+    // Rewind stages provider events under the run lock; publish its final state directly.
+    this.refreshSessionPersistence(agent);
+    await this.refreshSessionState(agent, { emit: false });
+    signal.throwIfAborted();
+    await this.persistSnapshot(agent);
+    signal.throwIfAborted();
+    this.emitState(agent, { persist: false });
   }
 
   async deleteAgentState(agentId: string): Promise<void> {
@@ -4005,6 +4063,7 @@ export class AgentManager {
         agent,
         typeof broadcast === "function" ? broadcast() : broadcast,
         typeof broadcastTimeline === "function" ? broadcastTimeline() : broadcastTimeline,
+        options.signal,
       );
       return;
     }
@@ -4016,6 +4075,7 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     broadcast: boolean,
     broadcastTimeline: boolean,
+    signal?: AbortSignal,
   ): Promise<void> {
     const historyEvents: Extract<AgentStreamEvent, { type: "timeline" }>[] = [];
     const providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[] = [];
@@ -4031,8 +4091,10 @@ export class AgentManager {
       }
     }
 
-    this.agentStreamCoalescer.flushAndDiscard(agent.id);
+    signal?.throwIfAborted();
     await this.deleteCommittedTimeline(agent.id);
+    signal?.throwIfAborted();
+    this.agentStreamCoalescer.flushAndDiscard(agent.id);
     this.timelineStore.delete(agent.id);
     this.timelineStore.initialize(agent.id, { timestamp: new Date().toISOString() });
     agent.historyPrimed = true;

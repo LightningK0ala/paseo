@@ -697,9 +697,13 @@ export interface AgentSession {
   setModel?(modelId: string | null): Promise<void>;
   setThinkingOption?(thinkingOptionId: string | null): Promise<void | AgentProviderNotice>;
   setFeature?(featureId: string, value: unknown): Promise<void>;
-  revertConversation?(input: { messageId: string }): Promise<void>;
-  revertFiles?(input: { messageId: string }): Promise<void>;
-  revertBoth?(input: { messageId: string }): Promise<void>;
+  /**
+   * `signal` aborts when the manager gives up on a stuck rewind and lets other work use the
+   * session. An implementation that sees it should stop before changing the session further.
+   */
+  revertConversation?(input: { messageId: string; signal?: AbortSignal }): Promise<void>;
+  revertFiles?(input: { messageId: string; signal?: AbortSignal }): Promise<void>;
+  revertBoth?(input: { messageId: string; signal?: AbortSignal }): Promise<void>;
   /**
    * Out-of-band prompt handler. When non-null, the manager runs the returned
    * handler instead of allocating a turn. The handler emits stream events

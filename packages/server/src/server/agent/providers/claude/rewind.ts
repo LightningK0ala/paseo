@@ -15,6 +15,7 @@ export async function revertClaudeConversation(input: {
   sdk: ClaudeRewindSdk;
   sessionId: string | null;
   messageId: string;
+  signal?: AbortSignal;
   resolveMessageId?: (messageId: string) => string | Promise<string>;
   setSessionId: (sessionId: string) => void | Promise<void>;
 }): Promise<void> {
@@ -25,6 +26,8 @@ export async function revertClaudeConversation(input: {
   const fork = await input.sdk.forkSession(input.sessionId, {
     upToMessageId: messageId,
   });
+  // The caller gave up on this rewind, and may have started a turn on the current session.
+  input.signal?.throwIfAborted();
   await input.setSessionId(fork.sessionId);
 }
 
@@ -45,6 +48,7 @@ export async function revertClaudeConversationAndFiles(input: {
   query: Query;
   sessionId: string | null;
   messageId: string;
+  signal?: AbortSignal;
   resolveMessageId?: (messageId: string) => string | Promise<string>;
   setSessionId: (sessionId: string) => void | Promise<void>;
 }): Promise<void> {

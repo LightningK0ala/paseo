@@ -322,6 +322,8 @@ interface AsyncMessageInput<T> {
 interface ClaudeReplayOwnership {
   restoredIds: ReadonlySet<string>;
   toolOwners: ReadonlyMap<string, string>;
+  /** Ids of the parent's own user records, so that a queued prompt that also has one shows once. */
+  userRecordIds: Set<string>;
   /** The parent's Task calls, keyed by tool-call id, so their cards replay labeled as they were live. */
   subagentToolCalls: ReadonlyMap<string, ClaudeSubagentCardFacts>;
 }
@@ -2852,7 +2854,7 @@ class ClaudeAgentSession implements AgentSession {
     return Array.from(commandMap.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async revertConversation(input: { messageId: string }): Promise<void> {
+  async revertConversation(input: { messageId: string; signal?: AbortSignal }): Promise<void> {
     const target = this.resolveConversationRewindTarget(input.messageId);
     if (target.kind === "fresh-session") {
       this.startFreshConversationSession();
@@ -2862,6 +2864,7 @@ class ClaudeAgentSession implements AgentSession {
       sdk: this.rewindSdk,
       sessionId: this.claudeSessionId,
       messageId: target.messageId,
+      signal: input.signal,
       resolveMessageId: (messageId) => this.resolveClaudeMessageId(messageId),
       setSessionId: (sessionId) => this.rebindConversationSession(sessionId),
     });
@@ -2875,8 +2878,9 @@ class ClaudeAgentSession implements AgentSession {
     });
   }
 
-  async revertBoth(input: { messageId: string }): Promise<void> {
+  async revertBoth(input: { messageId: string; signal?: AbortSignal }): Promise<void> {
     await this.revertFiles(input);
+    input.signal?.throwIfAborted();
     await this.revertConversation(input);
   }
 
@@ -5100,10 +5104,14 @@ class ClaudeAgentSession implements AgentSession {
     const workflowLinks = new ClaudeWorkflowLinkCollector();
     // Old Claude Code releases wrote subagents into the parent transcript.
     const inlineEntriesByAgentId = new Map<string, ClaudeHistoryEntry[]>();
+    const userRecordIds = new Set<string>();
     for await (const entry of readClaudeHistoryEntries(historyPath)) {
       if (entry.isSidechain !== true) {
         parentFacts.observe(entry);
         workflowLinks.observe(entry);
+        if (entry.type === "user" && !entry.isQueuedPrompt && typeof entry.uuid === "string") {
+          userRecordIds.add(entry.uuid);
+        }
       } else if (isClaudeSidechainEntry(entry)) {
         // Replay only asks whether the result is there; its body repeats the tool_result block.
         const kept = entry.toolUseResult ? { ...entry, toolUseResult: true } : entry;
@@ -5137,6 +5145,7 @@ class ClaudeAgentSession implements AgentSession {
     const replay = {
       restoredIds: restoredProviderSubagentIds,
       toolOwners: subagentReplay.toolOwners,
+      userRecordIds,
       subagentToolCalls: parentFacts.toolCalls,
     };
     if (observations.length === 0) return replay;
@@ -5159,6 +5168,10 @@ class ClaudeAgentSession implements AgentSession {
   ): void {
     if (entry.isSidechain) {
       return;
+    }
+    if (entry.isQueuedPrompt && typeof entry.uuid === "string") {
+      if (replay.userRecordIds.has(entry.uuid)) return;
+      replay.userRecordIds.add(entry.uuid);
     }
     const notificationToolUseId = readTaskNotificationToolUseIdFromHistoryRecord(entry);
     if (notificationToolUseId && replay.restoredIds.has(notificationToolUseId)) {

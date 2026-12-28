@@ -28,6 +28,8 @@ export interface ClaudeHistoryEntry {
   timestamp?: unknown;
   uuid?: unknown;
   message?: { content?: unknown; [key: string]: unknown };
+  /** A prompt sent while Claude was working, which has no user record of its own. */
+  isQueuedPrompt?: boolean;
   [key: string]: unknown;
 }
 
@@ -58,11 +60,35 @@ function toRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * A prompt sent while Claude is working is delivered between tool calls and recorded as an
+ * attachment at that point, not as a user record. Read it as the user record it stands for, under
+ * `source_uuid`: the id Paseo sent the prompt with, so a reopened chat names it as the live one
+ * did. Task notifications and messages from other agents are queued the same way but are not
+ * prompts; Claude Code tells them apart by mode and `isMeta`.
+ */
+function readQueuedPrompt(record: Record<string, unknown>): ClaudeHistoryEntry | null {
+  if (record.type !== "attachment" || record.isMeta) return null;
+  const queued = toRecord(record.attachment);
+  if (queued?.type !== "queued_command" || queued.commandMode !== "prompt" || queued.isMeta) {
+    return null;
+  }
+  const { attachment: _attachment, ...entry } = record;
+  return {
+    ...entry,
+    type: "user",
+    uuid: readNonEmptyString(queued.source_uuid) ?? record.uuid,
+    message: { role: "user", content: queued.prompt },
+    isQueuedPrompt: true,
+  };
+}
+
 function parseHistoryLine(line: Buffer): ClaudeHistoryEntry | null {
   if (isSkippedRecord(line)) return null;
   try {
     const text = line.toString("utf8").trim();
-    return text ? toRecord(JSON.parse(text)) : null;
+    const record = text ? toRecord(JSON.parse(text)) : null;
+    return record && (readQueuedPrompt(record) ?? record);
   } catch {
     // One corrupt row, or one too long for a string, must not lose the rest of the history.
     return null;
