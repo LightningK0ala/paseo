@@ -300,6 +300,16 @@ describe("a timeline that continues a saved conversation", () => {
     expect(rest).toMatchObject({ hasNewer: false, endSeq: 3_001 });
   });
 
+  it("shows the newest rows after a prompt that is the last one", async () => {
+    const store = await openSaved(1000);
+    const cursor = { epoch: store.getEpoch("agent-1"), seq: 10_001 + 21 };
+
+    const page = await store.readWindow("agent-1", { cursor, limit: 40 });
+
+    expect(texts(page.rows).slice(-2)).toEqual(["1000", "live"]);
+    expect(page.rows).toHaveLength(40);
+  });
+
   it("answers from the new timeline when it was replaced during the read", async () => {
     const store = await openSaved(300);
     const cursor = { epoch: store.getEpoch("agent-1"), seq: 1_001 };

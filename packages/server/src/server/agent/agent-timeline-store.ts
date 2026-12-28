@@ -12,6 +12,7 @@ import type {
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
 import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import type {
+  AgentTimelineCursor,
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
@@ -273,6 +274,30 @@ export class InMemoryAgentTimelineStore {
     if (this.requireState(agentId) !== state) return this.read(agentId, options);
     if (!older) return this.fetch(agentId, options);
     return selectPage(state, older, state.minSeq, options);
+  }
+
+  /**
+   * The rows around a prompt. Clients ask for them as the `limit` rows before
+   * `prompt.seq + limit / 2 + 1`, as if every row had one number. A saved row has as many as it
+   * has bytes, so the rows after the prompt are counted here instead.
+   */
+  async readWindow(
+    agentId: string,
+    options: { cursor: AgentTimelineCursor; limit: number },
+  ): Promise<AgentTimelineFetchResult> {
+    const { limit } = options;
+    let { cursor } = options;
+    const newerRows = Math.floor(limit / 2);
+    if (newerRows > 0) {
+      const promptSeq = Math.max(0, cursor.seq - newerRows - 1);
+      const newer = await this.read(agentId, {
+        direction: "after",
+        cursor: { epoch: cursor.epoch, seq: promptSeq },
+        limit: newerRows,
+      });
+      if (!newer.reset) cursor = { ...cursor, seq: (newer.endSeq ?? promptSeq) + 1 };
+    }
+    return this.read(agentId, { direction: "before", cursor, limit });
   }
 
   /** The rows a request needs when the held ones cannot answer it, or null when they can. */

@@ -63,6 +63,7 @@ import {
   type SeedAgentTimelineOptions,
 } from "./agent-timeline-store.js";
 import type {
+  AgentTimelineCursor,
   AgentTimelineFetchOptions,
   AgentTimelineFetchResult,
   AgentTimelineRow,
@@ -1248,6 +1249,15 @@ export class AgentManager {
       );
     }
     return page;
+  }
+
+  /** The rows around a prompt, for a cursor that counts rows past it. */
+  async readTimelineWindow(
+    id: string,
+    options: { cursor: AgentTimelineCursor; limit: number },
+  ): Promise<AgentTimelineFetchResult> {
+    this.requireAgent(id);
+    return this.timelineStore.readWindow(id, options);
   }
 
   getTimelineEpoch(id: string): string {

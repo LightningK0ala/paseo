@@ -7651,11 +7651,15 @@ export class Session {
       });
       const agentPayload = await this.buildAgentPayload(snapshot);
 
-      const fetchedControlTimeline = await this.agentManager.readTimeline(msg.agentId, {
-        direction,
-        cursor,
-        limit: pageLimit,
-      });
+      const isWindow = msg.mergeWindow === true && direction === "before";
+      const fetchedControlTimeline =
+        isWindow && cursor
+          ? await this.agentManager.readTimelineWindow(msg.agentId, { cursor, limit: pageLimit })
+          : await this.agentManager.readTimeline(msg.agentId, {
+              direction,
+              cursor,
+              limit: pageLimit,
+            });
       const selectedTimeline = {
         timeline: fetchedControlTimeline,
         entries: fetchedControlTimeline.rows,

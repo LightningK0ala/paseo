@@ -19,6 +19,11 @@ transcript. Clients must treat a sequence number as a cursor and never as a coun
 `getTimelineRows` for anything about the whole chat. Whole-chat reads (search, the prompt list,
 forking) take seconds on a chat of hundreds of megabytes, so nothing may do one on open.
 
+A prompt jump is the exception to the cursor rule. Apps ask for `prompt.seq + limit / 2 + 1` with
+`mergeWindow`, which counts rows by their numbers. The daemon takes the prompt back out of that
+cursor and counts the rows after it (`readTimelineWindow`), so keep the arithmetic in
+`planTimelinePromptJump` as it is.
+
 The invariants are:
 
 > A continuously subscribed client applies every committed row in order. Opening or resuming an

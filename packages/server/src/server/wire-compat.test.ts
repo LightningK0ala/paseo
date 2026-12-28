@@ -19,6 +19,7 @@ import { OWNER_PERMISSIONS } from "./authorization/index.js";
 import { DirectorySyncService } from "./directory-sync/index.js";
 import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js";
 import type { AgentTimelineRow } from "./agent/agent-manager.js";
+import type { ProjectedTimelineRow } from "./agent/timeline-projection.js";
 import { InMemoryAgentTimelineStore } from "./agent/agent-timeline-store.js";
 import type { AgentTimelineFetchOptions } from "./agent/agent-timeline-store-types.js";
 import { handleCreatePaseoWorktreeRequest } from "./worktree-session.js";
@@ -113,6 +114,13 @@ class InMemoryAgentManager {
 
   async readTimeline(_agentId: string, options?: AgentTimelineFetchOptions) {
     return this.timeline.read("agent-1", options);
+  }
+
+  async readTimelineWindow(
+    _agentId: string,
+    options: { cursor: AgentTimelineCursor; limit: number },
+  ) {
+    return this.timeline.readWindow("agent-1", options);
   }
 
   listAgents() {
@@ -317,6 +325,39 @@ async function emitTimelineResponse(options?: {
 }
 
 describe("wire compatibility", () => {
+  test("jumping to a prompt returns the rows after it however rows are numbered", async () => {
+    // Saved rows are numbered by their place in the file, so one row owns many numbers.
+    const rows = Array.from({ length: 100 }, (_, index): ProjectedTimelineRow => {
+      const [seqStart, seqEnd] = [index * 1000 + 1, (index + 1) * 1000];
+      return {
+        seq: seqEnd,
+        seqStart,
+        seqEnd,
+        sourceSeqRanges: [{ startSeq: seqStart, endSeq: seqEnd }],
+        collapsed: [],
+        timestamp: "2026-05-02T00:00:00.000Z",
+        item: { type: "user_message", text: `${index}`, messageId: `${index}` },
+      };
+    });
+    const target = rows[50]?.seq ?? 0;
+
+    // What released apps send: 40 rows, 20 of them after the prompt.
+    const { payload } = await emitTimelineResponse({
+      rows,
+      request: {
+        direction: "before",
+        cursor: { epoch: "epoch-1", seq: target + 21 },
+        limit: 40,
+        mergeWindow: true,
+      },
+    });
+
+    expect(payload.mergeWindow).toBe(true);
+    expect(payload.entries.map((entry) => entry.seqEnd)).toEqual(
+      rows.slice(31, 71).map((row) => row.seq),
+    );
+  });
+
   test("sends project updates only to clients that declare support", async () => {
     const project = createPersistedProjectRecord({
       projectId: "project-1",
