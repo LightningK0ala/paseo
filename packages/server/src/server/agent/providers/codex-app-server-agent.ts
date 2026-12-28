@@ -1947,6 +1947,17 @@ function readCodexHistoricalSubAgentThreadIds(item: unknown): string[] {
   );
 }
 
+/** Threads that an item is in contact with but doesn't start. */
+function readCodexContactedThreadIds(item: unknown): string[] {
+  const activity = readCodexSubAgentActivity(item);
+  if (activity) return activity.kind === "started" ? [] : [activity.agentThreadId];
+  const record = toObjectRecord(item);
+  const type = typeof record?.type === "string" ? record.type : undefined;
+  if (normalizeCodexThreadItemType(type) !== "collabAgentToolCall") return [];
+  if (record?.tool === "spawnAgent" || !Array.isArray(record?.receiverThreadIds)) return [];
+  return record.receiverThreadIds.filter((id): id is string => typeof id === "string");
+}
+
 function codexImageOutputFromResult(result: unknown): ProviderImageOutput | null {
   if (typeof result === "string") {
     const trimmed = result.trim();
@@ -2183,56 +2194,72 @@ async function loadCodexThreadHistoryTimeline(params: {
 interface CodexHistoryAccess {
   request: CodexHistoryRequest;
   questionTimeline: (callId: string) => ToolCallTimelineItem | null;
-  isClosed: () => boolean;
+  subagents: () => Promise<CodexSavedSubagents>;
 }
 
-/** A thread's saved history. It and its subagents' share one access, so they change session together. */
+/** A thread's saved history. It and its subagents' read through an access that can change session. */
 class CodexSavedHistory implements AgentHistory {
   readonly conversation: AgentHistorySource;
+  private readonly access: CodexHistoryAccess;
+  /** Its own, and those of later sessions, whose list of subagents it may have handed out. */
+  private readonly accesses: CodexHistoryAccess[];
+  private listed: CodexSavedSubagents | null = null;
 
-  constructor(
-    thread: CodexSavedThread,
-    private readonly access: CodexHistoryAccess,
-    private readonly subagents: () => Promise<CodexSavedSubagents>,
-  ) {
+  constructor(thread: CodexSavedThread) {
     this.conversation = thread.source;
+    this.access = thread.access;
+    this.accesses = [thread.access];
   }
 
   continueThrough(next: AgentHistory): void {
-    if (next instanceof CodexSavedHistory) Object.assign(this.access, next.access);
+    if (!(next instanceof CodexSavedHistory)) return;
+    for (const access of this.accesses) Object.assign(access, next.access);
+    this.accesses.push(next.access);
   }
 
   async listSubagents(): Promise<ProviderSubagentInputEvent[]> {
-    return (await this.subagents()).events;
+    this.listed = await this.access.subagents();
+    return this.listed.events;
   }
 
   async subagentConversation(id: string): Promise<AgentHistorySource | null> {
-    return (await this.subagents()).conversations.get(id) ?? null;
+    const { conversations } = this.listed ?? (await this.access.subagents());
+    return conversations.get(id) ?? null;
   }
 }
 
 /** A saved thread read a page at a time, and what the session has to know from the rest of it. */
 class CodexSavedThread implements CursorHistoryReader<CodexThreadItemEntry> {
   readonly pageSize = THREAD_PAGE_ITEMS;
-  readonly source = new CursorHistorySource<CodexThreadItemEntry>(this);
+  readonly source: CursorHistorySource<CodexThreadItemEntry>;
   readonly items: CodexThreadItems;
   /** Newest first. Complete, like the rest below, once `source.walkToStart()` is done. */
   readonly userMessages: Array<{ messageId: string; turnId: string }> = [];
   readonly questionIds = new Set<string>();
   /** The list and conversations of its subagents, once somebody asked for them. */
   subagents: Promise<CodexSavedSubagents> | null = null;
+  /** What the subagents did since it was opened. Null once live events can find their rows. */
+  heldNotifications: ParsedCodexNotification[] | null = [];
+  /** Saved rows of its subagents are the ones from before this. Later ones arrive live. */
+  openedAt = Date.now();
   /** The first found is the latest, and decides how the row that started the subagent is shown. */
   private readonly activities = new Map<
     string,
     { kind: CodexSubAgentActivity["kind"]; subAgentType?: string }
   >();
   private readonly routes = new Map<string, ToolCallTimelineItem>();
+  readonly subagentIds = new Set<string>();
 
   constructor(
     readonly threadId: string,
     readonly access: CodexHistoryAccess,
     private readonly cwd: string | null,
+    before?: number,
   ) {
+    this.source = new CursorHistorySource<CodexThreadItemEntry>(
+      this,
+      before === undefined ? {} : { isNewest: (entry) => startedBefore(entry, before) },
+    );
     this.items = new CodexThreadItems((...input) => access.request(...input), threadId);
   }
 
@@ -2323,6 +2350,11 @@ function codexItemTimestamp(entry: CodexThreadItemEntry, item: AgentTimelineItem
       : (entry.completedAtMs ?? entry.startedAtMs);
   if (ranAt != null) return new Date(ranAt).toISOString();
   return readCodexTurnHistoryTimestamp(entry.turn, item);
+}
+
+function startedBefore(entry: CodexThreadItemEntry, time: number): boolean {
+  const startedAt = entry.startedAtMs ?? entry.completedAtMs;
+  return startedAt == null || startedAt < time;
 }
 
 interface CodexSavedSubagents {
@@ -4162,9 +4194,12 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async readArchivedHistory(): Promise<void> {
-    await this.historyServer.use((client) => this.loadPersistedHistory(client));
-    // A paged thread is read again right away. Anything else has now been read whole.
-    if (!this.savedHistory) await this.historyServer.close();
+    try {
+      await this.historyServer.use((client) => this.loadPersistedHistory(client));
+    } finally {
+      // A paged thread is read again right away. Anything else was read whole, or can't be.
+      if (!this.savedHistory) await this.historyServer.close();
+    }
   }
 
   private async openHistoryClient(): Promise<CodexAppServerClient> {
@@ -4190,11 +4225,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     const access: CodexHistoryAccess = {
       request: this.requestHistory,
       questionTimeline: (callId) => this.asyncQuestions.timeline(callId),
-      isClosed: () => this.closed,
+      subagents: () => this.savedSubagents(thread),
     };
     const thread = new CodexSavedThread(threadId, access, this.config.cwd ?? null);
     this.savedThread = thread;
-    this.savedHistory = new CodexSavedHistory(thread, access, () => this.savedSubagents(thread));
+    this.savedHistory = new CodexSavedHistory(thread);
     this.persistedHistory = [];
     this.persistedProviderSubagentEvents = [];
     this.historyPending = true;
@@ -4204,13 +4239,62 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.resetCodexUserMessageTurns();
   }
 
-  /** Also lets live notifications find the subagents, so a turn waits for it. */
+  /**
+   * A subagent's live events belong to the row that started it, which can be anywhere in the
+   * thread. They are held until it is known, so that a prompt doesn't have to wait for that.
+   */
   private savedSubagents(thread: CodexSavedThread): Promise<CodexSavedSubagents> {
-    thread.subagents ??= this.readSavedSubagents(thread).catch((error: unknown) => {
-      thread.subagents = null;
-      throw error;
-    });
+    if (thread.subagents) return thread.subagents;
+    if (!thread.heldNotifications) {
+      // An earlier try failed. What was missed since is read with the rest.
+      thread.heldNotifications = [];
+      thread.openedAt = Date.now();
+      this.pendingSubAgentNotificationsByThreadId.clear();
+    }
+    // Whoever asked has to have the list before the events that follow it.
+    const release = () => setImmediate(() => this.releaseHeldNotifications(thread));
+    thread.subagents = this.readSavedSubagents(thread).then(
+      (found) => {
+        release();
+        return found;
+      },
+      (error: unknown) => {
+        thread.subagents = null;
+        release();
+        throw error;
+      },
+    );
     return thread.subagents;
+  }
+
+  private releaseHeldNotifications(thread: CodexSavedThread): void {
+    const held = thread.heldNotifications ?? [];
+    thread.heldNotifications = null;
+    if (this.savedThread !== thread || this.closed) return;
+    for (const parsed of held) this.routeNotification(parsed);
+  }
+
+  /** Whether this is about a subagent that may be a saved one whose row isn't known yet. */
+  private concernsSavedSubagent(parsed: ParsedCodexNotification): boolean {
+    const isLive = (threadId: string) => {
+      const callId = this.subAgentCallIdByChildThreadId.get(threadId);
+      return callId !== undefined && !this.savedThread?.subagentIds.has(threadId);
+    };
+    const threadId = getCodexNotificationThreadId(parsed);
+    if (threadId && this.currentThreadId && threadId !== this.currentThreadId && !isLive(threadId))
+      return true;
+    if (parsed.kind !== "item_started" && parsed.kind !== "item_completed") return false;
+    return readCodexContactedThreadIds(parsed.item).some((id) => !isLive(id));
+  }
+
+  /** Lets the subagents be listed in the background while a turn runs. */
+  private async listSavedSubagentsDuringTurn(thread: CodexSavedThread): Promise<void> {
+    if (!thread.heldNotifications) return;
+    const warn = (error: unknown) =>
+      this.logger.warn({ err: error }, "Failed to list saved Codex subagents");
+    // The manager has normally read the last page by now. The turn's own rows mustn't be in it.
+    await thread.source.fixEnd().catch(warn);
+    void this.savedSubagents(thread).catch(warn);
   }
 
   private async readSavedSubagents(root: CodexSavedThread): Promise<CodexSavedSubagents> {
@@ -4228,9 +4312,10 @@ export class CodexAppServerAgentSession implements AgentSession {
       visited.add(childThreadId);
       // A rewind has opened another thread, whose subagents these aren't.
       if (this.savedThread !== root) break;
+      root.subagentIds.add(childThreadId);
       found.events.push(...this.registerSavedSubagent(next));
       try {
-        const child = await this.readSavedChild(childThreadId, root.access);
+        const child = await this.readSavedChild(childThreadId, root);
         found.conversations.set(childThreadId, child.conversation);
         for (const route of child.routes)
           queue.push({
@@ -4240,7 +4325,7 @@ export class CodexAppServerAgentSession implements AgentSession {
           });
       } catch (error) {
         // Then it isn't the child that can't be read, and the list has to be made again.
-        if (root.access.isClosed()) throw error;
+        if (this.closed) throw error;
         this.logger.trace({ err: error, childThreadId }, "Failed to load Codex child history");
       }
     }
@@ -4271,9 +4356,10 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async readSavedChild(
     threadId: string,
-    access: CodexHistoryAccess,
+    root: CodexSavedThread,
   ): Promise<{ conversation: AgentHistorySource; routes: PersistedSubAgentRoute[] }> {
-    const child = new CodexSavedThread(threadId, access, this.config.cwd ?? null);
+    const { access, openedAt } = root;
+    const child = new CodexSavedThread(threadId, access, this.config.cwd ?? null, openedAt);
     if (await child.items.isSupported()) {
       await child.source.walkToStart();
       return { conversation: child.source, routes: child.subAgentRoutes() };
@@ -4288,9 +4374,12 @@ export class CodexAppServerAgentSession implements AgentSession {
           { maxResponseBytes: MAX_RESPONSE_BYTES },
         ),
     });
+    const saved = timeline.filter(
+      ({ timestamp }) => !timestamp || Date.parse(timestamp) < openedAt,
+    );
     const conversation = createWholeHistorySource({
-      endSeq: Math.max(1, timeline.length),
-      load: async () => timeline.map(({ item, timestamp }) => ({ item, timestamp })),
+      endSeq: Math.max(1, saved.length),
+      load: async () => saved.map(({ item, timestamp }) => ({ item, timestamp })),
     });
     return { conversation, routes: subAgentRoutes };
   }
@@ -4727,10 +4816,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       } else {
         await this.ensureThread();
       }
-      if (this.savedThread)
-        await this.savedSubagents(this.savedThread).catch((error: unknown) =>
-          this.logger.warn({ err: error }, "Failed to list saved Codex subagents"),
-        );
+      if (this.savedThread) await this.listSavedSubagentsDuringTurn(this.savedThread);
 
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const turnId = this.createTurnId();
@@ -5819,6 +5905,12 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     const parsed = CodexNotificationSchema.parse({ method, params });
     this.traceParsedNotification(method, params, parsed);
+    const held = this.savedThread?.heldNotifications;
+    if (held && this.concernsSavedSubagent(parsed)) held.push(parsed);
+    else this.routeNotification(parsed);
+  }
+
+  private routeNotification(parsed: ParsedCodexNotification): void {
     const route = this.resolveCodexThreadRoute(getCodexNotificationThreadId(parsed));
     if (route.kind === "pending_sub_agent") {
       this.bufferPendingSubAgentNotification(route.threadId, parsed);
@@ -5960,6 +6052,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private replayPendingSubAgentNotifications(threadIds: readonly string[]): void {
     for (const threadId of threadIds) {
+      this.unholdSubAgentNotifications(threadId);
       const pending = this.pendingSubAgentNotificationsByThreadId.get(threadId);
       if (!pending) {
         continue;
@@ -5973,6 +6066,17 @@ export class CodexAppServerAgentSession implements AgentSession {
         this.dispatchSubAgentNotification(parsed, callId);
       }
     }
+  }
+
+  /** It has just been started, so it isn't a saved one. */
+  private unholdSubAgentNotifications(threadId: string): void {
+    const held = this.savedThread?.heldNotifications;
+    if (!this.savedThread || !held || this.savedThread.subagentIds.has(threadId)) return;
+    const isIts = (parsed: ParsedCodexNotification) =>
+      getCodexNotificationThreadId(parsed) === threadId;
+    this.savedThread.heldNotifications = held.filter((parsed) => !isIts(parsed));
+    for (const parsed of held.filter(isIts))
+      this.bufferPendingSubAgentNotification(threadId, parsed);
   }
 
   private handleThreadStateNotification(parsed: ParsedCodexNotification): boolean {

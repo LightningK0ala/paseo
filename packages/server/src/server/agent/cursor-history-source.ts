@@ -125,6 +125,12 @@ export class CursorHistorySource<Entry> implements AgentHistorySource {
       .filter((prompt) => prompt.seq <= input.endSeq);
   }
 
+  /** Settles where it ends, so that nothing added from now on belongs to it. */
+  async fixEnd(): Promise<void> {
+    if (this.older !== null || this.reachedStart) return;
+    await this.walkUntil(() => this.pages.length > 0);
+  }
+
   /** Goes through the whole conversation a page at a time and keeps only its prompts. */
   walkToStart(): Promise<void> {
     return this.walkUntil(() => false);

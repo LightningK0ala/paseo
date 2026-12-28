@@ -1,6 +1,10 @@
 import { z } from "zod";
 import type { CursorPage } from "../../cursor-history-source.js";
-import { CodexResponseTooLargeError, MAX_RESPONSE_BYTES } from "./app-server-transport.js";
+import {
+  CodexAppServerRpcError,
+  CodexResponseTooLargeError,
+  MAX_RESPONSE_BYTES,
+} from "./app-server-transport.js";
 
 export const THREAD_PAGE_ITEMS = 100;
 /** A page is halved until it fits. One item on its own may be as large as any response. */
@@ -46,6 +50,14 @@ export type CodexHistoryRequest = (
   options: { maxResponseBytes: number },
 ) => Promise<unknown>;
 
+/** "Invalid request" is how an app-server answers a method it doesn't know. */
+function isUnsupported(error: unknown): boolean {
+  if (error instanceof z.ZodError) return true;
+  return (
+    error instanceof CodexAppServerRpcError && (error.code === -32600 || error.code === -32601)
+  );
+}
+
 /** Reads a thread's items newest first, however large single items or turns are. */
 export class CodexThreadItems {
   private pageItems = THREAD_PAGE_ITEMS;
@@ -63,11 +75,14 @@ export class CodexThreadItems {
    * not indexed yet, which resuming it does.
    */
   async isSupported(): Promise<boolean> {
-    try {
-      await this.list({ cursor: null, limit: 1 });
-      return true;
-    } catch (error) {
-      return error instanceof CodexResponseTooLargeError;
+    for (let isRetry = false; ; isRetry = true) {
+      try {
+        await this.list({ cursor: null, limit: 1 });
+        return true;
+      } catch (error) {
+        if (error instanceof CodexResponseTooLargeError) return true;
+        if (isRetry || isUnsupported(error)) return false;
+      }
     }
   }
 
@@ -176,9 +191,11 @@ export class CodexHistoryServer<Client extends { dispose(): Promise<void> }> {
     try {
       return await run(await opening);
     } catch (error) {
-      // The next read starts a new one, in case this one is gone.
-      if (!(error instanceof CodexResponseTooLargeError) && this.opening === opening)
-        await this.close();
+      // An answer, even a refusal, means it works. Otherwise it is gone, and the next read starts
+      // a new one.
+      const isAnswer =
+        error instanceof CodexAppServerRpcError || error instanceof CodexResponseTooLargeError;
+      if (!isAnswer && this.opening === opening) await this.close();
       throw error;
     } finally {
       this.users -= 1;

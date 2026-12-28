@@ -89,8 +89,8 @@ function threadHandlers(threads: Record<string, Turns>) {
         const data = items.slice(start, start + limit).map(({ turnId, item }) => ({
           turnId,
           item,
-          startedAtMs: 1_700_000_000_000,
-          completedAtMs: 1_700_000_001_000,
+          startedAtMs: item.liveAt ?? 1_700_000_000_000,
+          completedAtMs: item.liveAt ?? 1_700_000_001_000,
         }));
         const more = start + limit < items.length;
         return { data, nextCursor: more ? data[data.length - 1].item.id : null };
@@ -231,22 +231,6 @@ test("lists saved subagents and routes their later work to the row that started 
   await session.close();
 });
 
-test("finds saved subagents for a prompt sent as soon as the chat is open", async () => {
-  const root = manyTurns(3);
-  root[0].items.push(subAgent("s1", "started"));
-  const { handlers } = threadHandlers({ root, child: manyTurns(1) });
-  const appServer = createFakeCodexAppServer(handlers);
-  const { session, events } = await open(appServer);
-  await session.startTurn("go on");
-  appServer.says({ threadId: "child", itemId: "later", text: "more from the child" });
-  const fromChild = () =>
-    events.flatMap((event) =>
-      event.type === "provider_subagent" && event.event.type === "timeline" ? [event.event.id] : [],
-    );
-  await expect.poll(fromChild).toContain("child");
-  await session.close();
-});
-
 test("rewinds to a prompt from before the chat was opened", async () => {
   const root = manyTurns(30);
   const { handlers } = threadHandlers({ root, "forked-thread": root.slice(0, 3) });
@@ -337,7 +321,7 @@ test.each(["closed and opened again", "reloaded with its timeline kept"])(
 test("lists subagents after reopening when closing cut the first listing short", async () => {
   const root = manyTurns(3);
   root[0].items.push(subAgent("s1", "started"));
-  const { handlers } = threadHandlers({ root, child: manyTurns(1) });
+  const { handlers } = threadHandlers({ root, child: manyTurns(30) });
   const { "thread/items/list": list } = handlers;
   let askedForChild = () => {};
   const asked = new Promise<void>((resolve) => (askedForChild = resolve));
@@ -357,7 +341,206 @@ test("lists subagents after reopening when closing cut the first listing short",
   await manager.closeAgent(AGENT_ID);
   await resume();
   expect((await manager.loadProviderSubagents(AGENT_ID)).map(({ id }) => id)).toEqual(["child"]);
-  const { rows } = await manager.readProviderSubagentTimeline(AGENT_ID, "child", { limit: 0 });
-  expect(rows).toHaveLength(2);
+  // The list came from the second session, which is now closed too.
   await manager.closeAgent(AGENT_ID);
+  await resume();
+  const { rows } = await manager.readProviderSubagentTimeline(AGENT_ID, "child", { limit: 0 });
+  expect(rows).toHaveLength(manyTurns(30).flatMap(({ items }) => items).length);
+  await manager.closeAgent(AGENT_ID);
+});
+
+function gate() {
+  let release = () => {};
+  const opened = new Promise<void>((resolve) => (release = resolve));
+  return { open: () => release(), opened };
+}
+
+/** A chat whose subagents can't be listed until `listing` is opened. */
+async function openWhileListing(root = manyTurns(3), child = manyTurns(1)) {
+  root[0].items.push(subAgent("s1", "started"));
+  const { handlers } = threadHandlers({ root, child });
+  const { "thread/items/list": list } = handlers;
+  const listing = gate();
+  let turns = 0;
+  const appServer: FakeCodexAppServer = createFakeCodexAppServer({
+    ...handlers,
+    "thread/items/list": async (raw: unknown) => {
+      if ((raw as ListParams).threadId === "child") await listing.opened;
+      return list(raw);
+    },
+    "turn/start": () => {
+      appServer.startsTurn({ threadId: "root", turnId: `live-${(turns += 1)}` });
+      return {};
+    },
+    "turn/interrupt": () => {
+      appServer.completeTurn({ threadId: "root", status: "interrupted" });
+      return {};
+    },
+  });
+  const { manager, resume } = managerFor(() => appServer);
+  await resume();
+  await manager.hydrateTimelineFromProvider(AGENT_ID);
+  const send = async (text: string) => {
+    const run = await manager.replaceAgentRun(AGENT_ID, text, { clientMessageId: text });
+    // Like the daemon, which only logs a run that fails.
+    void (async () => {
+      for await (const _event of run);
+    })().catch(() => {});
+  };
+  const sent = () =>
+    appServer
+      .requests()
+      .filter(({ method }) => method === "turn/start")
+      .map(({ params }) => (params as { input: Array<{ text: string }> }).input[0].text);
+  const prompts = async () =>
+    (await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 0 })).rows
+      .flatMap(({ item }) => (item.type === "user_message" ? [item.text] : []))
+      .slice(3);
+  return { appServer, manager, listing, send, sent, prompts };
+}
+
+const LISTING_LEFT = [
+  { left: "a little", ms: 300 },
+  { left: "more than the manager waits", ms: 5_000 },
+];
+
+test.each(LISTING_LEFT)(
+  "sends both prompts while subagents are listed, with $left of that left",
+  async ({ ms }) => {
+    const { manager, listing, send, sent, prompts } = await openWhileListing();
+    setTimeout(listing.open, ms).unref();
+    await send("first");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await send("second");
+    await expect.poll(sent).toEqual(["first", "second"]);
+    await expect.poll(prompts).toEqual(["first", "second"]);
+    expect(manager.getAgent(AGENT_ID)).toMatchObject({ lifecycle: "running" });
+    listing.open();
+    await manager.closeAgent(AGENT_ID);
+  },
+  10_000,
+);
+
+test.each(LISTING_LEFT)(
+  "cancels a prompt while subagents are listed, with $left of that left",
+  async ({ ms }) => {
+    const { manager, listing, send, prompts } = await openWhileListing();
+    setTimeout(listing.open, ms).unref();
+    await send("first");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await manager.cancelAgentRun(AGENT_ID)).toEqual({ status: "settled" });
+    await expect.poll(() => manager.getAgent(AGENT_ID)?.lifecycle).toBe("idle");
+    expect(manager.getAgent(AGENT_ID)?.lastError).toBeUndefined();
+    expect(await prompts()).toEqual(["first"]);
+    listing.open();
+    await manager.closeAgent(AGENT_ID);
+  },
+  10_000,
+);
+
+test("shows what a saved subagent does while subagents are listed once, after its saved rows", async () => {
+  const child = manyTurns(1);
+  const { appServer, manager, listing, send, sent } = await openWhileListing(manyTurns(3), child);
+  await send("go on");
+  await expect.poll(sent).toHaveLength(1);
+  const contact = { parentThreadId: "root", callId: "s2", threadId: "child", agentPath: "/w" };
+  appServer.completesSubAgentActivity({ ...contact, kind: "interacted" });
+  appServer.says({ threadId: "child", itemId: "later", text: "more from the child" });
+  appServer.says({ threadId: "new", itemId: "n1", text: "from a new one" });
+  appServer.startsSubAgent({ ...contact, callId: "s3", threadId: "new" });
+  // The app-server has saved it too by the time the child is read.
+  child[0].items.push({ ...said("later", "more from the child"), liveAt: Date.now() + 1_000 });
+  await expect
+    .poll(async () => {
+      const { rows } = await manager.readProviderSubagentTimeline(AGENT_ID, "new", { limit: 0 });
+      return rows.map(({ item }) => item);
+    })
+    .toEqual([expect.objectContaining({ text: "from a new one" })]);
+  appServer.completeTurn({ threadId: "root" });
+  await expect.poll(() => manager.getAgent(AGENT_ID)?.lifecycle).toBe("idle");
+  listing.open();
+
+  expect((await manager.loadProviderSubagents(AGENT_ID)).map(({ id }) => id).toSorted()).toEqual([
+    "child",
+    "new",
+  ]);
+  // Time for the held events to follow the list.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const saved = await manager.readProviderSubagentTimeline(AGENT_ID, "child", { limit: 0 });
+  expect(saved.rows.map(({ item }) => ("text" in item ? item.text : item.type))).toEqual([
+    "prompt u0",
+    "answer a0",
+    "more from the child",
+  ]);
+  const { rows } = await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 0 });
+  const callIds = rows.flatMap(({ item }) =>
+    item.type === "tool_call" && item.detail.type === "sub_agent" ? [item.callId] : [],
+  );
+  expect(new Set(callIds)).toEqual(new Set(["s1", "s3"]));
+  await manager.closeAgent(AGENT_ID);
+});
+
+test("keeps the rows of a turn sent right after opening out of the saved ones", async () => {
+  const root = manyTurns(3);
+  const { handlers } = threadHandlers({ root });
+  const { session } = await open(
+    createFakeCodexAppServer({
+      ...handlers,
+      "thread/items/list": async (raw: unknown) => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return handlers["thread/items/list"](raw);
+      },
+      "turn/start": () => {
+        root.push({ id: "live", items: [user("live"), said("live-answer")] });
+        return {};
+      },
+    }),
+  );
+  await session.startTurn("go on");
+  const { conversation } = session.savedHistory!;
+  const { rows } = await conversation.readBackward({ endSeq: conversation.endSeq, limit: 1 });
+  expect(rows.at(-1)?.item).toMatchObject({ messageId: "a2" });
+  await session.close();
+});
+
+test("lists subagents again when somebody asks after the first try failed", async () => {
+  const root = manyTurns(30);
+  root[0].items.push(subAgent("s1", "started"));
+  const { handlers } = threadHandlers({ root, child: manyTurns(1) });
+  const { "thread/items/list": list } = handlers;
+  let isBroken = true;
+  const { manager, resume } = managerFor(() =>
+    createFakeCodexAppServer({
+      ...handlers,
+      "thread/items/list": async (raw: unknown) => {
+        const page = list(raw);
+        // The oldest page, which opening the chat doesn't need.
+        if (isBroken && page.data.some(({ item }) => item.id === "u0"))
+          throw new Error("disk busy");
+        return page;
+      },
+    }),
+  );
+  await resume();
+  await manager.hydrateTimelineFromProvider(AGENT_ID);
+  expect(await manager.loadProviderSubagents(AGENT_ID)).toEqual([]);
+  isBroken = false;
+  expect(await manager.loadProviderSubagents(AGENT_ID)).toMatchObject([{ id: "child" }]);
+  await manager.closeAgent(AGENT_ID);
+});
+
+test("pages a thread although the check for it failed once", async () => {
+  const { handlers } = threadHandlers({ root: manyTurns(3) });
+  let checks = 0;
+  const { session } = await open(
+    createFakeCodexAppServer({
+      ...handlers,
+      "thread/items/list": async (raw: unknown) => {
+        if ((checks += 1) === 1) throw new Error("disk busy");
+        return handlers["thread/items/list"](raw);
+      },
+    }),
+  );
+  expect(session.savedHistory).not.toBeNull();
+  await session.close();
 });

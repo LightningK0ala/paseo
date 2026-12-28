@@ -1286,8 +1286,13 @@ export class AgentManager {
 
   /** Subagents of a saved chat are listed after it opens, so wait for that before listing them. */
   async loadProviderSubagents(parentAgentId: string): Promise<ProviderSubagentDescriptor[]> {
-    this.requirePublicAgent(parentAgentId);
-    await this.savedHistories.get(parentAgentId)?.done;
+    const agent = this.requirePublicAgent(parentAgentId);
+    const inUse = this.savedHistories.get(parentAgentId);
+    const lastTry = inUse?.done;
+    await lastTry;
+    if (inUse?.failed && inUse.done === lastTry)
+      inUse.done = this.listSavedSubagents(agent, inUse, true);
+    await inUse?.done;
     return this.listProviderSubagents(parentAgentId);
   }
 
@@ -4310,7 +4315,7 @@ export class AgentManager {
   }
 
   private async listSavedSubagents(
-    agent: ActiveManagedAgent,
+    agent: Pick<ManagedAgent, "id" | "provider">,
     inUse: SavedHistoryInUse,
     broadcast: boolean,
   ): Promise<void> {
