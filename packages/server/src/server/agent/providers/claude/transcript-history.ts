@@ -23,9 +23,12 @@ import {
  * the reply before it is finished.
  */
 
-export interface ClaudeTranscriptRecord {
+export interface ClaudeRecordSpan {
   start: number;
   end: number;
+}
+
+export interface ClaudeTranscriptRecord extends ClaudeRecordSpan {
   entry: ClaudeHistoryEntry;
 }
 
@@ -91,6 +94,11 @@ function startsCleanly(entry: ClaudeHistoryEntry, previous: ClaudeHistoryEntry):
 interface MappedRecord {
   record: ClaudeTranscriptRecord;
   items: AgentTimelineItem[];
+  /**
+   * Set on a record from outside the page, read for the other half of these calls. Only they are
+   * wanted from it, not a picture or a reply beside them.
+   */
+  only?: ReadonlySet<string>;
 }
 
 interface Segment {
@@ -124,12 +132,10 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
           start,
           (input.limit || rows + WHOLE_READ_ROWS) - rows,
         );
-        const completions = start === end ? await this.completions(segment) : [];
+        const unfinished = start === end ? unansweredCalls(segment) : new Set<string>();
+        const completions = await this.completions(segment, unfinished);
         const mapped = await this.map([...segment.records, ...completions]);
-        // Only the calls are wanted from what comes after the page, not a picture beside them.
-        for (const later of mapped.slice(segment.records.length)) {
-          later.items = later.items.filter((item) => item.type === "tool_call");
-        }
+        for (const later of mapped.slice(segment.records.length)) later.only = unfinished;
         rows += countRows(mapped);
         groups.push(mapped);
         start = segment.start;
@@ -152,7 +158,10 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
           end,
           (input.limit || rows + WHOLE_READ_ROWS) - rows,
         );
-        const part = await this.map(segment.records);
+        const uncalled = uncalledResults(segment);
+        const calls = await this.callsBefore(file, segment, uncalled);
+        const part = await this.map([...calls, ...segment.records]);
+        for (const earlier of part.slice(0, calls.length)) earlier.only = uncalled;
         mapped.push(...part);
         rows += countRows(part.filter(({ record }) => record.end >= input.startSeq));
         end = segment.end;
@@ -183,14 +192,17 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
   private toPage(mapped: MappedRecord[], firstSeq: number, end: number): AgentHistoryPage {
     const rows: AgentHistoryRow[] = [];
     let previousSeq = firstSeq - 1;
-    for (const { record, items } of mapped) {
-      const timestamp = normalizeProviderReplayTimestamp(record.entry.timestamp) ?? undefined;
+    for (const { record, items, only } of mapped) {
+      const timestamp = timestampOf(record);
+      let seqStart = (only ? record.start : previousSeq) + 1;
       items.forEach((item, index) => {
-        const seqEnd = index === items.length - 1 ? record.end : record.start + 1 + index;
-        const seqStart = record.start >= end ? record.start + 1 : previousSeq + 1;
-        rows.push({ seqStart, seqEnd, item, ...(timestamp ? { timestamp } : {}) });
-        previousSeq = seqEnd;
+        const seqEnd = rowEnd(record, items, index);
+        if (!only || (item.type === "tool_call" && only.has(item.callId))) {
+          rows.push({ seqStart, seqEnd, item, ...(timestamp ? { timestamp } : {}) });
+        }
+        seqStart = seqEnd + 1;
       });
+      if (!only) previousSeq = seqStart - 1;
     }
     const reachedEnd = end >= this.endSeq;
     const last = rows.at(-1);
@@ -287,14 +299,13 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
   }
 
   /** Results that come after `segment` for calls made in it, when a reader stops mid-call. */
-  private async completions(segment: Segment): Promise<ClaudeTranscriptRecord[]> {
-    if (segment.end >= this.options.size) return [];
-    const open = new Set(segment.records.flatMap(({ entry }) => toolUseIds(entry)));
-    for (const { entry } of segment.records) {
-      for (const id of toolResultIds(entry)) open.delete(id);
-    }
+  private async completions(
+    segment: Segment,
+    calls: ReadonlySet<string>,
+  ): Promise<ClaudeTranscriptRecord[]> {
+    const open = new Set(calls);
     const found: ClaudeTranscriptRecord[] = [];
-    if (open.size === 0) return found;
+    if (segment.end >= this.options.size || open.size === 0) return found;
     const end = Math.min(this.options.size, segment.end + TOOL_CALL_SEARCH_BYTES);
     for await (const { start, line } of readTranscriptLines(this.options.transcriptPath, {
       start: segment.end,
@@ -306,6 +317,24 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
       found.push({ start, end: start + line.length + 1, entry });
       for (const id of toolResultIds(entry)) open.delete(id);
       if (open.size === 0) break;
+    }
+    return found;
+  }
+
+  /** Calls that come before `segment` for results in it, when a reader starts mid-call. */
+  private async callsBefore(
+    file: fs.promises.FileHandle,
+    segment: Segment,
+    results: ReadonlySet<string>,
+  ): Promise<ClaudeTranscriptRecord[]> {
+    const wanted = new Set(results);
+    const found: ClaudeTranscriptRecord[] = [];
+    if (wanted.size === 0) return found;
+    for await (const record of this.recordsBefore(file, segment.start)) {
+      if (segment.start - record.end > TOOL_CALL_SEARCH_BYTES) break;
+      const ids = toolUseIds(record.entry).filter((id) => wanted.delete(id));
+      if (ids.length > 0) found.unshift(record);
+      if (wanted.size === 0) break;
     }
     return found;
   }
@@ -369,6 +398,31 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
       if (record) yield record;
     }
   }
+}
+
+/** The last number of a row: the end of its record, or a byte inside it when more rows follow. */
+function rowEnd(record: ClaudeRecordSpan, items: readonly unknown[], index: number): number {
+  return index === items.length - 1 ? record.end : record.start + 1 + index;
+}
+
+function timestampOf(record: ClaudeTranscriptRecord): string | undefined {
+  return normalizeProviderReplayTimestamp(record.entry.timestamp) ?? undefined;
+}
+
+function unansweredCalls(segment: Segment): Set<string> {
+  const open = new Set(segment.records.flatMap(({ entry }) => toolUseIds(entry)));
+  for (const { entry } of segment.records) for (const id of toolResultIds(entry)) open.delete(id);
+  return open;
+}
+
+function uncalledResults(segment: Segment): Set<string> {
+  const called = new Set<string>();
+  const uncalled = new Set<string>();
+  for (const { entry } of segment.records) {
+    for (const id of toolUseIds(entry)) called.add(id);
+    for (const id of toolResultIds(entry)) if (!called.has(id)) uncalled.add(id);
+  }
+  return uncalled;
 }
 
 function countRows(mapped: readonly MappedRecord[]): number {

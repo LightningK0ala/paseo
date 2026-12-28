@@ -57,7 +57,7 @@ function screenshots(): unknown[] {
 }
 
 function label(item: AgentTimelineItem): string {
-  if (item.type === "user_message" || item.type === "assistant_message") return item.text;
+  if ("text" in item && item.type !== "error") return item.text;
   return item.type === "tool_call" ? `${item.callId} ${item.status}` : item.type;
 }
 
@@ -67,16 +67,44 @@ const EXPECTED = Array.from({ length: TURNS }, (_, index) => [
   `reply ${index}`,
 ]).flat();
 
+function labels(page: Pick<AgentTimelineFetchResult, "rows">): string[] {
+  return page.rows.map((row) => label(row.item));
+}
+
+function writeRecords(file: string, records: unknown[]): void {
+  writeFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(""));
+}
+
+/** Imports the saved session in `cwd`, closes it, and opens it again. */
+async function openChat(root: string, cwd: string) {
+  const logger = createTestLogger();
+  const storage = new AgentStorage(path.join(root, "agents"), logger);
+  const client = new ClaudeAgentClient({
+    logger,
+    queryFactory: vi.fn(() => {
+      throw new Error("opening a chat must not start a query");
+    }),
+    resolveVersion: async () => "2.1.220",
+  });
+  client.isAvailable = async () => true;
+  const manager = new AgentManager({ clients: { claude: client }, registry: storage, logger });
+  const { id: agentId } = await manager.importProviderSession({
+    provider: "claude",
+    providerHandleId: SESSION_ID,
+    cwd,
+    workspaceId: "workspace",
+  });
+  await manager.closeAgent(agentId);
+  await ensureAgentLoaded(agentId, { agentManager: manager, agentStorage: storage, logger });
+  return { manager, agentId };
+}
+
 describe("opening a saved chat", () => {
   let root: string;
   let cwd: string;
   let manager: AgentManager;
   let agentId: string;
   let events: AgentManagerEvent[];
-
-  function labels(page: Pick<AgentTimelineFetchResult, "rows">): string[] {
-    return page.rows.map((row) => label(row.item));
-  }
 
   beforeEach(async () => {
     root = mkdtempSync(path.join(os.tmpdir(), "saved-history-"));
@@ -89,9 +117,7 @@ describe("opening a saved chat", () => {
     const subagentDir = path.join(projectDir, SESSION_ID, "subagents");
     mkdirSync(cwd, { recursive: true });
     mkdirSync(subagentDir, { recursive: true });
-    const write = (file: string, records: unknown[]) =>
-      writeFileSync(file, records.map((record) => `${JSON.stringify(record)}\n`).join(""));
-    write(path.join(projectDir, `${SESSION_ID}.jsonl`), [
+    writeRecords(path.join(projectDir, `${SESSION_ID}.jsonl`), [
       ...screenshots(),
       ...Array.from({ length: TURNS }, (_, index) => turn(index)).flat(),
       assistant("agent-call", [
@@ -101,36 +127,17 @@ describe("opening a saved chat", () => {
         { type: "tool_result", tool_use_id: SUBAGENT_CALL, content: "looked" },
       ]),
     ]);
-    write(path.join(subagentDir, "agent-a1.meta.json"), [{ toolUseId: SUBAGENT_CALL }]);
-    write(
+    writeRecords(path.join(subagentDir, "agent-a1.meta.json"), [{ toolUseId: SUBAGENT_CALL }]);
+    writeRecords(
       path.join(subagentDir, "agent-a1.jsonl"),
       Array.from({ length: TURNS }, (_, index) => turn(index))
         .flat()
         .map((record) => Object.assign({ isSidechain: true, agentId: "a1" }, record)),
     );
 
-    const logger = createTestLogger();
-    const storage = new AgentStorage(path.join(root, "agents"), logger);
-    const client = new ClaudeAgentClient({
-      logger,
-      queryFactory: vi.fn(() => {
-        throw new Error("opening a chat must not start a query");
-      }),
-      resolveVersion: async () => "2.1.220",
-    });
-    client.isAvailable = async () => true;
-    manager = new AgentManager({ clients: { claude: client }, registry: storage, logger });
+    ({ manager, agentId } = await openChat(root, cwd));
     events = [];
     manager.subscribe((event) => events.push(event), { replayState: false });
-    const imported = await manager.importProviderSession({
-      provider: "claude",
-      providerHandleId: SESSION_ID,
-      cwd,
-      workspaceId: "workspace",
-    });
-    agentId = imported.id;
-    await manager.closeAgent(agentId);
-    await ensureAgentLoaded(agentId, { agentManager: manager, agentStorage: storage, logger });
   });
 
   afterEach(async () => {
@@ -211,5 +218,129 @@ describe("opening a saved chat", () => {
       (event) => event.type === "timeline_replacement" || event.type === "agent_stream",
     );
     expect(relevant).toEqual([{ type: "timeline_replacement", agentId, epoch }]);
+  });
+});
+
+describe("paging a saved chat across records that belong together", () => {
+  const call = (id: string) => ({ type: "tool_use", id, name: "Bash", input: { command: id } });
+  const result = (id: string) =>
+    user(`result-${id}`, [{ type: "tool_result", tool_use_id: id, content: "out" }]);
+  /** One reply, which Claude Code writes as a record per block. */
+  const replyPart = (uuid: string, block: unknown) => ({
+    type: "assistant",
+    uuid,
+    message: { id: "msg-reply", role: "assistant", content: [block] },
+  });
+  const queued = {
+    type: "attachment",
+    uuid: "queued-record",
+    attachment: {
+      type: "queued_command",
+      commandMode: "prompt",
+      source_uuid: "queued",
+      prompt: "sent while working",
+    },
+  };
+  const EDGES = [
+    user("start", "start"),
+    replyPart("reply-1", { type: "thinking", thinking: "first half, " }),
+    replyPart("reply-2", { type: "thinking", thinking: "second half" }),
+    replyPart("reply-3", call("slow")),
+    replyPart("reply-4", call("fast")),
+    result("fast"),
+    assistant("busy", [call("during")]),
+    result("during"),
+    result("slow"),
+    queued,
+    user("queued", "sent while working"),
+    assistant("answer", [{ type: "text", text: "answer" }]),
+    assistant("dead", [call("never answered")]),
+    user("after", "carry on"),
+    assistant("carried", [{ type: "text", text: "carried on" }]),
+  ];
+  const EDGE_LABELS = [
+    "start",
+    "first half, second half",
+    "slow completed",
+    "fast completed",
+    "during completed",
+    "sent while working",
+    "answer",
+    "never answered canceled",
+    "carry on",
+    "carried on",
+  ];
+  let root: string;
+  let manager: AgentManager;
+  let agentId: string;
+
+  beforeEach(async () => {
+    root = mkdtempSync(path.join(os.tmpdir(), "saved-history-edges-"));
+    const cwd = path.join(root, "repo");
+    const configDir = path.join(root, "claude-config");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    const projectDir = claudeProjectDirSync(cwd, { configDir });
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    // Enough turns after them that the interesting records are read from disk.
+    writeRecords(path.join(projectDir, `${SESSION_ID}.jsonl`), [
+      ...EDGES,
+      ...Array.from({ length: TURNS }, (_, index) => turn(index)).flat(),
+      assistant("working", [call("last call")]),
+    ]);
+    ({ manager, agentId } = await openChat(root, cwd));
+  });
+
+  afterEach(async () => {
+    await manager.closeAgent(agentId);
+    await manager.flush();
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("reads the same rows, numbered the same, wherever a page starts or ends", async () => {
+    const { rows: whole, epoch } = await manager.readTimeline(agentId, { limit: 0 });
+    expect(labels({ rows: whole }).slice(0, EDGE_LABELS.length)).toEqual(EDGE_LABELS);
+    // Nothing was said after this one, so it may still finish.
+    expect(labels({ rows: whole }).at(-1)).toBe("last call running");
+
+    // Every number belongs to exactly one row.
+    const ranges = whole.flatMap((row) => row.sourceSeqRanges);
+    ranges.sort((left, right) => left.startSeq - right.startSeq);
+    let next = 1;
+    for (const { startSeq, endSeq } of ranges) {
+      expect(startSeq).toBe(next);
+      next = endSeq + 1;
+    }
+
+    const byStart = new Map(whole.map((row) => [row.seqStart, row]));
+    for (const [index, row] of whole.slice(0, EDGE_LABELS.length + 2).entries()) {
+      for (const limit of [1, 2, 3, 5]) {
+        const older = await manager.readTimeline(agentId, {
+          direction: "before",
+          cursor: { epoch, seq: row.seqStart },
+          limit,
+        });
+        const newer = await manager.readTimeline(agentId, {
+          direction: "after",
+          cursor: { epoch, seq: row.seqStart - 1 },
+          limit,
+        });
+        for (const found of [...older.rows, ...newer.rows]) {
+          expect(found).toEqual(byStart.get(found.seqStart));
+        }
+        expect(labels(older)).toEqual(
+          labels({ rows: whole.slice(index - older.rows.length, index) }),
+        );
+        expect(older.hasOlder).toBe(older.rows.length < index);
+        const reached = newer.endSeq ?? 0;
+        const isNewer = ({ seqStart }: { seqStart: number }) =>
+          seqStart >= row.seqStart && seqStart <= reached;
+        expect(labels({ rows: newer.rows.filter(isNewer) })).toEqual(
+          labels({ rows: whole.filter(isNewer) }),
+        );
+        expect(reached).toBeGreaterThanOrEqual(row.seqStart);
+      }
+    }
   });
 });

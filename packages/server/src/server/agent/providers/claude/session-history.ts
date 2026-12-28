@@ -399,8 +399,12 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
     }
     const tasks = await this.tasksFor(records);
 
+    let openAtLastPrompt: ReadonlySet<string> = new Set();
     const mapped: AgentTimelineItem[][] = [];
     for (const { entry } of records) {
+      if (!entry.isSidechain && !entry.isQueuedPrompt && this.options.isPrompt(entry)) {
+        openAtLastPrompt = new Set(openToolCalls.keys());
+      }
       if (entry.isSidechain) {
         mapped.push([]);
         continue;
@@ -423,8 +427,12 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
         ...convert(entry).map((item) => this.options.labelSubagentCard(item, calls.toolCalls)),
       ]);
     }
-    if (records.at(-1)?.end === this.options.size) this.options.onEndConverted(openToolCalls);
-    return mapped;
+    const reachesEnd = records.at(-1)?.end === this.options.size;
+    if (reachesEnd) this.options.onEndConverted(openToolCalls);
+    // The conversation went on without a result for these, so none is coming.
+    const isAbandoned = (id: string) =>
+      openToolCalls.has(id) && (!reachesEnd || openAtLastPrompt.has(id));
+    return mapped.map((items) => items.map((item) => cancelAbandoned(item, isAbandoned)));
   }
 
   private async tasksFor(
@@ -625,6 +633,15 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
       },
     });
   }
+}
+
+function cancelAbandoned(
+  item: AgentTimelineItem,
+  isAbandoned: (toolCallId: string) => boolean,
+): AgentTimelineItem {
+  return item.type === "tool_call" && item.status === "running" && isAbandoned(item.callId)
+    ? { ...item, status: "canceled", error: null }
+    : item;
 }
 
 function timestampOf(entry: ClaudeHistoryEntry): { timestamp?: string } {
