@@ -1,4 +1,4 @@
-import { savedSubagents, SessionChildren } from "./children.js";
+import { OpenCodeHistory, SessionChildren } from "./children.js";
 import { SessionTurns } from "./turns.js";
 import { V2Timeline } from "./timeline.js";
 import { waitForLocationReady, awaitPaseoPlugin } from "./readiness.js";
@@ -34,13 +34,7 @@ import { modelRef, modesFromV2 } from "./mapping.js";
 import { V2_CAPABILITIES } from "./capabilities.js";
 import { features } from "./configuration.js";
 import { commands } from "./commands.js";
-import {
-  type HistoryNotice,
-  lastTurn,
-  messages,
-  OpenCodeHistorySource,
-  unsettledMessages,
-} from "./history.js";
+import { type HistoryNotice, lastTurn, messages, unsettledMessages } from "./history.js";
 import { SessionPermissions } from "./permissions.js";
 import { SessionUsage } from "./usage.js";
 
@@ -275,10 +269,7 @@ export class OpenCodeV2Session implements AgentSession {
       await this.reconnectIfExited();
       return this.client;
     };
-    return {
-      conversation: new OpenCodeHistorySource(connect, this.id, { notices: this.historyNotices }),
-      ...savedSubagents(connect, this.id),
-    };
+    return new OpenCodeHistory(connect, this.id, this.historyNotices);
   }
   async *streamHistory() {
     await this.reconnectIfExited();

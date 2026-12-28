@@ -55,6 +55,12 @@ export interface AgentHistory {
   /** Descriptors only, of what was there when the history was opened. A subagent's conversation is read when somebody opens it. */
   listSubagents(): Promise<ProviderSubagentInputEvent[]>;
   subagentConversation(subagentId: string): Promise<AgentHistorySource | null>;
+  /**
+   * For a history that is read through its session. A chat that is closed and opened again keeps
+   * its timeline, and with it this history and its row numbers, so it and every conversation it
+   * handed out have to read through the session of `next` from now on.
+   */
+  continueThrough?(next: AgentHistory): void;
 }
 
 /** Serves a conversation that has to be put together whole, such as several merged transcripts. */

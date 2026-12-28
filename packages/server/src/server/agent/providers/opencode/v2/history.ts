@@ -8,7 +8,7 @@ import type {
 import { isSystemInjectedEnvelope } from "../../../agent-prompt.js";
 import type { V2Api } from "./api.js";
 import { STRUCTURED_OUTPUT_TOOL } from "./structured-output.js";
-import { V2Timeline } from "./timeline.js";
+import { isFinished, V2Timeline } from "./timeline.js";
 
 const HISTORY_PAGE_MESSAGES = 40;
 const REFRESH_PAGE_MESSAGES = 10;
@@ -53,16 +53,24 @@ export async function messages(client: V2Api, sessionID: string): Promise<Sessio
   return result;
 }
 
-/** What a session that is being opened may still add to: its last turn, unless that has ended. */
+/**
+ * What a session that is being opened may still add to: its last turn, unless that has ended. A
+ * prompt sent to steer a turn doesn't start another, so it goes back past one that follows
+ * unfinished work.
+ */
 export async function lastTurn(client: V2Api, sessionID: string): Promise<SessionMessageInfo[]> {
   const result: SessionMessageInfo[] = [];
   let cursor: string | null = null;
   do {
     const page = await newestFirst(client, sessionID, { cursor, limit: REFRESH_PAGE_MESSAGES });
     result.push(...page.messages);
-    const start = result.findIndex(({ type }) => type === "idle" || type === "user");
-    if (start !== -1) return result.slice(0, start + 1).toReversed();
     cursor = page.older;
+    const start = result.findIndex(({ type }, index) => {
+      const before = result[index + 1];
+      if (type !== "user") return type === "idle";
+      return before ? isFinished(before) : !cursor;
+    });
+    if (start !== -1) return result.slice(0, start + 1).toReversed();
   } while (cursor);
   return result.toReversed();
 }

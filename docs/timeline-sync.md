@@ -15,6 +15,11 @@ of the saved conversation and the live rows after it, and reads older pages from
 storage each time they are asked for, so opening a chat costs the same however long it is. Sequence
 numbers then come from the provider and are far apart: Claude's are byte positions in the
 transcript. Clients must treat a sequence number as a cursor and never as a count.
+
+A chat keeps its timeline when it is closed and opened again, and in a reload that doesn't rebuild
+it. A history that reads through its session must implement `AgentHistory.continueThrough`, so that
+the kept timeline reads older rows through the new session, under the same numbers.
+
 `AgentManager.fetchTimeline` and `getTimeline` see only the rows in memory; use `readTimeline` or
 `getTimelineRows` for anything about the whole chat. Whole-chat reads (search, forking) take
 seconds and hundreds of megabytes on the largest chats, so nothing may do one on open. Those that

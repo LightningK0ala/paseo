@@ -213,7 +213,7 @@ function newTurnState(structured: boolean): TimelineState {
   return { structured, submitted: undefined };
 }
 
-function isFinished(message: SessionMessageInfo): boolean {
+export function isFinished(message: SessionMessageInfo): boolean {
   if (message.type === "compaction") return message.status !== "running";
   if (message.type !== "assistant") return true;
   return (

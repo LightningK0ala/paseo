@@ -1,8 +1,10 @@
+import { tmpdir } from "node:os";
 import type { SessionMessageInfo } from "@opencode/client";
 import { expect, test } from "vitest";
 import { createTestLogger } from "../../../../../test-utils/test-logger.js";
 import type { AgentHistoryRow } from "../../../agent-history-source.js";
-import type { AgentStreamEvent } from "../../../agent-sdk-types.js";
+import { AgentManager } from "../../../agent-manager.js";
+import type { AgentClient, AgentSession, AgentStreamEvent } from "../../../agent-sdk-types.js";
 import { withOpenCodeRuntimeNotice } from "../runtime-notice.js";
 import { V2Harness } from "../test-utils/v2-harness.js";
 import { OpenCodeV2AgentClient } from "./agent.js";
@@ -274,4 +276,148 @@ test("lists saved subagents and ends their conversation where live updates start
   } finally {
     await session.close();
   }
+});
+
+function addChild(harness: V2Harness, outcome: "succeeded" | "failed" = "succeeded") {
+  const child = {
+    info: { ...harness.info, id: "child", parentID: "session", title: "Synthetic child", outcome },
+    history: longConversation(),
+  };
+  harness.children.push(child);
+  return child;
+}
+
+const HANDLE = { provider: "opencode" as const, sessionId: "session", nativeHandle: "session" };
+const AGENT_ID = "00000000-0000-4000-8000-000000000001";
+
+function managerFor(harness: V2Harness, wrap = (session: AgentSession) => session) {
+  const logger = createTestLogger();
+  const client = new OpenCodeV2AgentClient({ logger, runtime: harness.runtime });
+  harness.api.session.switchAgent = async () => undefined;
+  const wrapped: AgentClient = Object.create(client, {
+    resumeSession: {
+      value: async (...input: Parameters<typeof client.resumeSession>) =>
+        wrap(await client.resumeSession(...input)),
+    },
+  });
+  const manager = new AgentManager({ clients: { opencode: wrapped }, logger });
+  const resume = () => manager.resumeAgentFromPersistence(HANDLE, { cwd: tmpdir() }, AGENT_ID);
+  return { manager, resume };
+}
+
+test.each(["closed and opened again", "reloaded with its timeline kept"])(
+  "reads older history and subagents of a chat that was %s",
+  async (how) => {
+    const harness = new V2Harness();
+    harness.history.push(...longConversation());
+    addChild(harness);
+    const { manager, resume } = managerFor(harness);
+    await resume();
+    await manager.hydrateTimelineFromProvider(AGENT_ID);
+    await manager.loadProviderSubagents(AGENT_ID);
+    const latest = await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 20 });
+
+    if (how === "closed and opened again") {
+      await manager.closeAgent(AGENT_ID);
+      await resume();
+      await manager.hydrateTimelineFromProvider(AGENT_ID);
+    } else await manager.reloadAgentSession(AGENT_ID);
+
+    const again = await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 20 });
+    expect(again.rows).toEqual(latest.rows);
+    const whole = await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 0 });
+    expect(whole.rows[0].item).toMatchObject({ text: "prompt u0" });
+    expect(whole.rows.slice(-latest.rows.length)).toEqual(latest.rows);
+    const prompts = whole.rows.filter(({ item }) => item.type === "user_message");
+    expect(prompts).toHaveLength(12);
+    const child = await manager.readProviderSubagentTimeline(AGENT_ID, "child", { limit: 0 });
+    expect(child.rows).toHaveLength(whole.rows.length);
+    await manager.closeAgent(AGENT_ID);
+  },
+);
+
+test("lists subagents after reopening when closing cut the first listing short", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation());
+  addChild(harness);
+  const { manager, resume } = managerFor(harness);
+  await resume();
+  const { list } = harness.api.session;
+  harness.api.session.list = async () => {
+    throw new Error("connection lost");
+  };
+  await manager.hydrateTimelineFromProvider(AGENT_ID);
+  expect(await manager.loadProviderSubagents(AGENT_ID)).toEqual([]);
+  harness.api.session.list = list;
+  await manager.closeAgent(AGENT_ID);
+  await resume();
+  expect(await manager.loadProviderSubagents(AGENT_ID)).toMatchObject([{ id: "child" }]);
+  await manager.closeAgent(AGENT_ID);
+});
+
+test("opens a chat that gets its first version notice without reading it whole", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation());
+  addChild(harness, "failed");
+  const { manager, resume } = managerFor(harness, (session) =>
+    withOpenCodeRuntimeNotice(session, 2),
+  );
+  await resume();
+  const { rows } = await manager.readTimeline(AGENT_ID, { direction: "tail", limit: 5 });
+  expect(rows.at(-1)?.item).toMatchObject({ type: "notification" });
+  expect(rows.at(-2)?.item).toMatchObject({ type: "tool_call" });
+  expect(await manager.loadProviderSubagents(AGENT_ID)).toMatchObject([
+    { id: "child", status: "failed" },
+  ]);
+  expect(harness.messagesRead).toBeLessThan(harness.history.length);
+  await manager.closeAgent(AGENT_ID);
+});
+
+test("reads only the last turn of a session and its subagents when opening them", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation());
+  addChild(harness);
+  const { session, items } = await open(harness);
+  expect(harness.messagesRead).toBeLessThan(70);
+  expect(items).toEqual([]);
+  await session.close();
+});
+
+test("shows late results of work a steering prompt came in the middle of", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation(), prompt("work"));
+  const slow = answer("slow", [tool("slow-tool", "running")], false);
+  harness.history.push(slow, prompt("steer"));
+  const { session, items } = await open(harness);
+  slow.content = [tool("slow-tool", "completed")];
+  touch(harness, "done");
+  await expect.poll(() => items).toEqual([expect.stringContaining("slow-tool")]);
+  await session.close();
+});
+
+test("goes on from the same place after a page could not be read", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation());
+  const saved = source(harness);
+  const { list } = harness.api.message;
+  let reads = 0;
+  harness.api.message.list = async (...input) => {
+    if ((reads += 1) === 4) throw new Error("connection lost");
+    return list(...input);
+  };
+  const whole = { endSeq: saved.endSeq, limit: 0 };
+  await expect(saved.readBackward(whole)).rejects.toThrow("connection lost");
+  expect(await saved.readBackward(whole)).toEqual(await source(harness).readBackward(whole));
+});
+
+test("refuses to number rows of a conversation that changed underneath it", async () => {
+  const harness = new V2Harness();
+  harness.history.push(...longConversation());
+  const saved = source(harness);
+  const prompts = await saved.readPrompts({ endSeq: saved.endSeq });
+  const changed = harness.history.find(({ id }) => id === "a8-1") as Assistant;
+  changed.content.pop();
+  await expect(saved.readForward({ startSeq: prompts[8].seq, limit: 5 })).rejects.toThrow(
+    "changed after it was opened",
+  );
 });

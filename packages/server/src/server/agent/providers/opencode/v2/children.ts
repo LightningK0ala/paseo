@@ -6,7 +6,13 @@ import type { AgentStreamEvent } from "../../../agent-sdk-types.js";
 
 import type { ProviderSubagentInputEvent } from "../../../provider-subagents/store.js";
 
-import { lastTurn, newestMessageId, OpenCodeHistorySource, unsettledMessages } from "./history.js";
+import {
+  type HistoryNotice,
+  lastTurn,
+  newestMessageId,
+  OpenCodeHistorySource,
+  unsettledMessages,
+} from "./history.js";
 import type { AgentHistory } from "../../../agent-history-source.js";
 
 import type { V2Api } from "./api.js";
@@ -51,33 +57,45 @@ function describeChild(
   };
 }
 
-export function savedSubagents(
-  connect: () => Promise<V2Api>,
-  rootID: string,
-): Omit<AgentHistory, "conversation"> {
+export class OpenCodeHistory implements AgentHistory {
+  readonly conversation: OpenCodeHistorySource;
   // What a child adds after it was listed arrives live, so its saved conversation ends there.
-  const newestIds = new Map<string, string>();
-  return {
-    async listSubagents() {
-      const client = await connect();
-      const active = await client.session.active();
-      const events: ProviderSubagentInputEvent[] = [];
-      const list = async (parentID: string) => {
-        for await (const info of childSessions(client, parentID)) {
-          const newestId = await newestMessageId(client, info.id);
-          if (newestId) newestIds.set(info.id, newestId);
-          events.push(describeChild(info, { rootID, isActive: Boolean(active[info.id]) }));
-          await list(info.id);
-        }
-      };
-      await list(rootID);
-      return events;
-    },
-    async subagentConversation(id) {
-      const newestId = newestIds.get(id);
-      return newestId ? new OpenCodeHistorySource(connect, id, { newestId }) : null;
-    },
-  };
+  private readonly newestIds = new Map<string, string>();
+
+  constructor(
+    private connect: () => Promise<V2Api>,
+    private readonly rootID: string,
+    notices: HistoryNotice[],
+  ) {
+    this.conversation = new OpenCodeHistorySource(() => this.connect(), rootID, { notices });
+  }
+
+  continueThrough(next: AgentHistory): void {
+    if (next instanceof OpenCodeHistory) this.connect = next.connect;
+  }
+
+  async listSubagents(): Promise<ProviderSubagentInputEvent[]> {
+    const client = await this.connect();
+    const active = await client.session.active();
+    const events: ProviderSubagentInputEvent[] = [];
+    const list = async (parentID: string) => {
+      for await (const info of childSessions(client, parentID)) {
+        const newestId = await newestMessageId(client, info.id);
+        if (newestId) this.newestIds.set(info.id, newestId);
+        events.push(
+          describeChild(info, { rootID: this.rootID, isActive: Boolean(active[info.id]) }),
+        );
+        await list(info.id);
+      }
+    };
+    await list(this.rootID);
+    return events;
+  }
+
+  async subagentConversation(id: string): Promise<OpenCodeHistorySource | null> {
+    const newestId = this.newestIds.get(id);
+    return newestId ? new OpenCodeHistorySource(() => this.connect(), id, { newestId }) : null;
+  }
 }
 export class SessionChildren {
   private readonly children = new Map<string, V2Timeline>();
