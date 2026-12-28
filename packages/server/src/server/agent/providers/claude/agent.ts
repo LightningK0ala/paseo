@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { promises } from "node:fs";
 import path from "node:path";
+import pLimit from "p-limit";
 import {
   type AgentDefinition,
   type CanUseTool,
@@ -41,7 +42,11 @@ import {
   parseClaudeCodeVersion,
   resolveClaudeDisabledThinkingForModel,
 } from "./model-manifest.js";
-import { measureClaudeHistory, type ClaudeHistoryEntry } from "./history-reader.js";
+import {
+  measureClaudeHistory,
+  readTranscriptLines,
+  type ClaudeHistoryEntry,
+} from "./history-reader.js";
 import {
   ClaudeSessionHistory,
   type ClaudeHistoryConverter,
@@ -1679,8 +1684,11 @@ export class ClaudeAgentClient implements AgentClient {
     const candidates = await collectRecentClaudeSessions(sessionsRoot, scanLimit, {
       rootIsProjectDir: Boolean(options?.cwd),
     });
+    const limitReads = pLimit(IMPORT_LISTING_CONCURRENCY);
     const parsed = await Promise.all(
-      candidates.map((candidate) => parseClaudeSessionDescriptor(candidate.path, candidate.mtime)),
+      candidates.map(({ path: file, mtime }) =>
+        limitReads(() => parseClaudeSessionDescriptor(file, mtime)),
+      ),
     );
     return parsed
       .filter((session): session is ImportableProviderSession => session !== null)
@@ -6153,18 +6161,28 @@ interface ClaudeSessionDescriptorAccumulator {
   lastPromptPreview: string | null;
 }
 
-const CLAUDE_IMPORT_DESCRIPTOR_RECORD_PATTERN = /"type"\s*:\s*"(?:user|custom-title|ai-title)"/;
-const CLAUDE_SESSION_ID_KEY_PATTERN = /"sessionId"\s*:/;
-const CLAUDE_CWD_KEY_PATTERN = /"cwd"\s*:/;
+const IMPORT_LISTING_CONCURRENCY = 4;
+const IMPORT_USER_MARKER = Buffer.from('"user"');
+const IMPORT_TEXT_MARKER = Buffer.from('"text"');
+const IMPORT_TOOL_RESULT_MARKER = Buffer.from('"tool_use_id"');
+const IMPORT_TITLE_MARKERS = ['"custom-title"', '"ai-title"'].map((marker) => Buffer.from(marker));
+const IMPORT_SESSION_ID_MARKER = Buffer.from('"sessionId"');
+const IMPORT_CWD_MARKER = Buffer.from('"cwd"');
 
+/** Most of a transcript is tool output, so only lines that can change the listing are parsed. */
 function shouldParseClaudeSessionDescriptorLine(
-  line: string,
+  line: Buffer,
   acc: ClaudeSessionDescriptorAccumulator,
 ): boolean {
+  if (line.includes(IMPORT_USER_MARKER)) {
+    const isOnlyResult =
+      line.includes(IMPORT_TOOL_RESULT_MARKER) && !line.includes(IMPORT_TEXT_MARKER);
+    if (!isOnlyResult) return true;
+  }
   return (
-    CLAUDE_IMPORT_DESCRIPTOR_RECORD_PATTERN.test(line) ||
-    (!acc.sessionId && CLAUDE_SESSION_ID_KEY_PATTERN.test(line)) ||
-    (!acc.cwd && CLAUDE_CWD_KEY_PATTERN.test(line))
+    IMPORT_TITLE_MARKERS.some((marker) => line.includes(marker)) ||
+    (!acc.sessionId && line.includes(IMPORT_SESSION_ID_MARKER)) ||
+    (!acc.cwd && line.includes(IMPORT_CWD_MARKER))
   );
 }
 
@@ -6212,13 +6230,6 @@ async function parseClaudeSessionDescriptor(
   filePath: string,
   mtime: Date,
 ): Promise<ImportableProviderSession | null> {
-  let content: string;
-  try {
-    content = await fsPromises.readFile(filePath, "utf8");
-  } catch {
-    return null;
-  }
-
   const acc: ClaudeSessionDescriptorAccumulator = {
     sessionId: null,
     cwd: null,
@@ -6229,15 +6240,19 @@ async function parseClaudeSessionDescriptor(
     lastPromptPreview: null,
   };
 
-  for (const line of content.split(/\r?\n/)) {
-    if (!line || !shouldParseClaudeSessionDescriptorLine(line, acc)) continue;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
+  try {
+    for await (const { line } of readTranscriptLines(filePath)) {
+      if (!shouldParseClaudeSessionDescriptorLine(line, acc)) continue;
+      let entry: unknown;
+      try {
+        entry = JSON.parse(line.toString("utf8"));
+      } catch {
+        continue;
+      }
+      applyClaudeSessionEntryToAccumulator(entry, acc);
     }
-    applyClaudeSessionEntryToAccumulator(entry, acc);
+  } catch {
+    return null;
   }
 
   const { sessionId, cwd } = acc;
