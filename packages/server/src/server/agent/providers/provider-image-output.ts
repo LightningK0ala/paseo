@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,14 +22,13 @@ const PROVIDER_IMAGE_ATTACHMENT_DIR_PREFIX = `${PROVIDER_IMAGE_ATTACHMENT_DIR}-`
 const PRIVATE_ATTACHMENT_DIR_MODE = 0o700;
 const MATERIALIZED_IMAGE_FILE_MODE = 0o600;
 
-let materializedImageAttachmentDir: string | null = null;
+let fallbackAttachmentDir: string | null = null;
 
-function canReuseMaterializedImageAttachmentDir(dir: string): boolean {
+/** Whether `dir` is a real directory that belongs to us, so nobody else can read or swap files. */
+function claimAttachmentDir(dir: string): boolean {
   try {
     const stats = fsSync.lstatSync(dir);
-    if (!stats.isDirectory()) {
-      return false;
-    }
+    if (!stats.isDirectory() || (process.getuid && stats.uid !== process.getuid())) return false;
     fsSync.chmodSync(dir, PRIVATE_ATTACHMENT_DIR_MODE);
     return true;
   } catch {
@@ -37,19 +36,39 @@ function canReuseMaterializedImageAttachmentDir(dir: string): boolean {
   }
 }
 
+/**
+ * The same directory for every run, so that opening a chat again finds its images instead of
+ * writing another copy. Its name can be guessed, so a directory somebody else put there is not used.
+ */
 function getMaterializedImageAttachmentDir(): string {
-  if (
-    materializedImageAttachmentDir &&
-    canReuseMaterializedImageAttachmentDir(materializedImageAttachmentDir)
-  ) {
-    return materializedImageAttachmentDir;
+  const owner = process.getuid?.() ?? "user";
+  const shared = path.join(os.tmpdir(), `${PROVIDER_IMAGE_ATTACHMENT_DIR_PREFIX}${owner}`);
+  try {
+    fsSync.mkdirSync(shared, { mode: PRIVATE_ATTACHMENT_DIR_MODE });
+  } catch {
+    // Usually it exists already. The claim below decides whether it can be used.
   }
-
-  materializedImageAttachmentDir = fsSync.mkdtempSync(
+  if (claimAttachmentDir(shared)) return shared;
+  if (fallbackAttachmentDir && claimAttachmentDir(fallbackAttachmentDir)) {
+    return fallbackAttachmentDir;
+  }
+  fallbackAttachmentDir = fsSync.mkdtempSync(
     path.join(os.tmpdir(), PROVIDER_IMAGE_ATTACHMENT_DIR_PREFIX),
   );
-  fsSync.chmodSync(materializedImageAttachmentDir, PRIVATE_ATTACHMENT_DIR_MODE);
-  return materializedImageAttachmentDir;
+  return fallbackAttachmentDir;
+}
+
+/** Refreshing the time of a file in use keeps it from being cleaned up as an old temporary file. */
+function reuseImageFile(filePath: string, size: number): boolean {
+  try {
+    const stats = fsSync.lstatSync(filePath);
+    if (!stats.isFile() || stats.size !== size) return false;
+    const now = new Date();
+    fsSync.utimesSync(filePath, now, now);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function getImageExtension(mimeType: string): string {
@@ -81,9 +100,8 @@ function normalizeImageData(mimeType: string, data: string): { mimeType: string;
   return { mimeType, data };
 }
 
-// Filenames are a content hash of the bytes so re-materializing the same image
-// within a process reuses the existing temp file instead of leaking a fresh one
-// for repeated image blocks or history replay.
+// Filenames are a content hash of the bytes, so the same image is written once however often
+// its chat is read.
 export function materializeProviderImage(image: {
   data: string;
   mimeType: string | null;
@@ -94,8 +112,12 @@ export function materializeProviderImage(image: {
   const extension = getImageExtension(normalized.mimeType);
   const hash = createHash("sha256").update(bytes).digest("hex");
   const filePath = path.join(attachmentsDir, `${hash}.${extension}`);
-  fsSync.writeFileSync(filePath, bytes, { mode: MATERIALIZED_IMAGE_FILE_MODE });
-  fsSync.chmodSync(filePath, MATERIALIZED_IMAGE_FILE_MODE);
+  if (!reuseImageFile(filePath, bytes.length)) {
+    // Renamed into place, so that a reader or another daemon never sees half an image.
+    const partialPath = `${filePath}.${randomUUID()}.partial`;
+    fsSync.writeFileSync(partialPath, bytes, { mode: MATERIALIZED_IMAGE_FILE_MODE });
+    fsSync.renameSync(partialPath, filePath);
+  }
   return { path: filePath };
 }
 
