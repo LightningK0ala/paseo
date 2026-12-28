@@ -49,3 +49,25 @@ test("reads the transcript again after a read that failed", async () => {
     { userMessageId: "first", assistantMessageId: null },
   ]);
 });
+
+test("lists a prompt once when its two records are not read together", async () => {
+  // Long enough to be converted alone, apart from the copy written when Claude read it.
+  const long = "x".repeat(9 * 1024 * 1024);
+  const attachment = {
+    type: "queued_command",
+    commandMode: "prompt",
+    source_uuid: "sent",
+    prompt: long,
+  };
+  const transcript = lines(
+    user("first", "hello"),
+    { type: "attachment", uuid: "queued", attachment },
+    user("sent", long),
+  );
+  writeFileSync(transcriptPath, transcript);
+  const { conversation } = openHistory(transcript);
+
+  const prompts = await conversation.readPrompts?.({ endSeq: conversation.endSeq });
+
+  expect(prompts?.map(({ text }) => text.length)).toEqual([5, long.length]);
+});
