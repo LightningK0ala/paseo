@@ -2160,7 +2160,7 @@ class ClaudeAgentSession implements AgentSession {
   });
   /** The saved conversation this session continues, or null for a new one. */
   savedHistory: ClaudeSessionHistory<ToolUseCacheEntry> | null = null;
-  private savedTasksRestored = false;
+  private savedStateRestored: Promise<void> | null = null;
   private savedToolCallsRestored = false;
   private historyPending = false;
   private turnState: TurnState = "idle";
@@ -2297,11 +2297,6 @@ class ClaudeAgentSession implements AgentSession {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
-    if (this.savedHistory && !this.savedTasksRestored) {
-      await this.restoreSavedTasks(this.savedHistory);
-      // A turn starts subagents of its own, so the saved ones have to be told apart first.
-      await this.savedHistory.listSubagents().catch(() => undefined);
-    }
     if (this.closed) {
       throw new Error("Claude session is closed");
     }
@@ -2336,11 +2331,16 @@ class ClaudeAgentSession implements AgentSession {
     if (sdkUserMessageId) this.unstartedMessageUuids.add(sdkUserMessageId);
 
     let cancelIssued = false;
+    let markCanceled = () => {};
+    const canceled = new Promise<void>((resolve) => {
+      markCanceled = resolve;
+    });
     const requestCancel = () => {
       if (cancelIssued) {
         return;
       }
       cancelIssued = true;
+      markCanceled();
       if (this.cancelCurrentTurn === requestCancel) {
         this.cancelCurrentTurn = null;
       }
@@ -2364,9 +2364,13 @@ class ClaudeAgentSession implements AgentSession {
     this.notifySubscribers({ type: "turn_started", provider: "claude" });
 
     try {
-      await this.ensureQuery();
+      // Reads the transcript, which can take a while, so a stop does not wait for it to finish.
+      if (this.savedHistory) {
+        await Promise.race([this.restoreSavedState(this.savedHistory), canceled]);
+      }
+      if (!cancelIssued) await this.ensureQuery();
       if (cancelIssued) {
-        // Stopped while Claude was still starting up: withdrawn by never sending it.
+        // Stopped or closed before Claude was ready: withdrawn by never sending it.
         if (sdkUserMessageId) this.unstartedMessageUuids.delete(sdkUserMessageId);
         return { turnId };
       }
@@ -5099,7 +5103,7 @@ class ClaudeAgentSession implements AgentSession {
   /** Finds the saved conversation. Nothing in it is read until something asks for it. */
   async openSavedHistory(sessionId: string): Promise<void> {
     this.taskState.reset();
-    this.savedTasksRestored = false;
+    this.savedStateRestored = null;
     this.savedToolCallsRestored = false;
     this.rewindAnchorsRestored = false;
     let transcriptPath: string | null = null;
@@ -5137,14 +5141,21 @@ class ClaudeAgentSession implements AgentSession {
     this.historyPending = true;
   }
 
-  /** The next task update changes the saved list, so the list has to be there first. */
-  private async restoreSavedTasks(history: ClaudeSessionHistory<ToolUseCacheEntry>): Promise<void> {
-    this.savedTasksRestored = true;
-    try {
-      await history.replayTasks(this.taskState);
-    } catch (error) {
-      this.logger.warn({ err: error }, "Failed to restore the saved Claude task list");
-    }
+  /**
+   * What a turn needs from the saved conversation. Its task updates change the saved list, and it
+   * starts subagents of its own, so the saved ones have to be told apart first. Shared, because a
+   * prompt sent after a stop needs the same read the stopped one was waiting for.
+   */
+  private restoreSavedState(history: ClaudeSessionHistory<ToolUseCacheEntry>): Promise<void> {
+    this.savedStateRestored ??= (async () => {
+      try {
+        await history.replayTasks(this.taskState);
+      } catch (error) {
+        this.logger.warn({ err: error }, "Failed to restore the saved Claude task list");
+      }
+      await history.listSubagents().catch(() => undefined);
+    })();
+    return this.savedStateRestored;
   }
 
   /** Calls the saved conversation never finished. The next turn to end cancels them. */

@@ -4,8 +4,10 @@ import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
+import { AgentManager } from "../../agent-manager.js";
 import { ClaudeAgentClient } from "./agent.js";
 import { claudeProjectDirSync } from "./project-dir.js";
+import { ClaudeSessionHistory } from "./session-history.js";
 import { streamSession } from "../test-utils/session-stream-adapter.js";
 import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
 
@@ -16,6 +18,7 @@ interface QueryMock {
   close: ReturnType<typeof vi.fn>;
   setPermissionMode: ReturnType<typeof vi.fn>;
   setModel: ReturnType<typeof vi.fn>;
+  applyFlagSettings: ReturnType<typeof vi.fn>;
   supportedModels: ReturnType<typeof vi.fn>;
   supportedCommands: ReturnType<typeof vi.fn>;
   rewindFiles: ReturnType<typeof vi.fn>;
@@ -152,6 +155,7 @@ function createScriptedQuery(params: {
     close: vi.fn(() => undefined),
     setPermissionMode: vi.fn(async () => undefined),
     setModel: vi.fn(async () => undefined),
+    applyFlagSettings: vi.fn(async () => undefined),
     supportedModels: vi.fn(async () => [{ value: "opus", displayName: "Opus" }]),
     supportedCommands: vi.fn(async () => []),
     rewindFiles: vi.fn(async () => ({ canRewind: true })),
@@ -714,6 +718,7 @@ test("recovers when the query pump sees a single interrupt abort before the next
       }),
       setPermissionMode: vi.fn(async () => undefined),
       setModel: vi.fn(async () => undefined),
+      applyFlagSettings: vi.fn(async () => undefined),
       supportedModels: vi.fn(async () => [{ value: "opus", displayName: "Opus" }]),
       supportedCommands: vi.fn(async () => []),
       rewindFiles: vi.fn(async () => ({ canRewind: true })),
@@ -1129,6 +1134,78 @@ test("the first prompt after rewinding a chat that was just reopened gets its an
     expect(collectAssistantText(events)).toBe("Answered");
     expect(queryFactory).toHaveBeenCalledTimes(1);
   } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a prompt stopped while its chat's history is read never reaches Claude", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claude-stop-during-history-"));
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(root, "config"));
+  const projectDir = claudeProjectDirSync(root, { configDir: path.join(root, "config") });
+  mkdirSync(projectDir, { recursive: true });
+  const saved = { type: "user", uuid: "user-1", message: { role: "user", content: "Start" } };
+  writeFileSync(path.join(projectDir, "slow-session.jsonl"), `${JSON.stringify(saved)}\n`);
+  const queries: ScriptedQuery[] = [];
+  queryFactory.mockImplementation(({ prompt }: { prompt: AsyncIterable<unknown> }) => {
+    const query = createScriptedQuery({
+      prompt,
+      sessionId: "slow-session",
+      handlePrompt: ({ query: current }) => {
+        current.emit({
+          type: "assistant",
+          session_id: "slow-session",
+          message: { id: "reply", content: [{ type: "text", text: "Answered" }] },
+        });
+        current.emit(buildSuccessResult("slow-session"));
+      },
+    });
+    queries.push(query);
+    return query;
+  });
+  let finishReading = () => {};
+  const reading = new Promise<void>((resolve) => {
+    finishReading = resolve;
+  });
+  const replayTasks = vi
+    .spyOn(ClaudeSessionHistory.prototype, "replayTasks")
+    .mockImplementation(() => reading);
+  const logger = createTestLogger();
+  const client = new ClaudeAgentClient({
+    logger,
+    queryFactory,
+    resolveBinary: async () => "/test/claude/bin",
+  });
+  client.isAvailable = async () => true;
+  const manager = new AgentManager({ clients: { claude: client }, logger });
+
+  try {
+    const { id } = await manager.importProviderSession({
+      provider: "claude",
+      providerHandleId: "slow-session",
+      cwd: root,
+      workspaceId: "workspace",
+    });
+    const stopped = collectUntilTerminal(manager.streamAgent(id, "Stop me"));
+    await waitFor(() => replayTasks.mock.calls.length === 1);
+    await manager.cancelAgentRun(id);
+    expect((await stopped).at(-1)?.type).toBe("turn_canceled");
+    expect(manager.getAgent(id)?.lifecycle).toBe("idle");
+
+    const next = collectUntilTerminal(manager.streamAgent(id, "Answer me"));
+    // The second prompt needs the same read, so it must not overtake it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(queryFactory).not.toHaveBeenCalled();
+    finishReading();
+
+    expect(collectAssistantText(await next)).toBe("Answered");
+    expect(queries.flatMap((query) => query.prompts.map(({ text }) => text))).toEqual([
+      "Answer me",
+    ]);
+
+    await manager.closeAgent(id);
+  } finally {
+    replayTasks.mockRestore();
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
