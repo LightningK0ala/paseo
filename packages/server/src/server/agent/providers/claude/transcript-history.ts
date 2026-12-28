@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 
 import type {
   AgentHistoryPage,
+  AgentHistoryPrompt,
   AgentHistoryRow,
   AgentHistorySource,
 } from "../../agent-history-source.js";
@@ -37,6 +38,8 @@ export interface ClaudeTranscriptHistoryOptions {
   size: number;
   /** Items for each record. Called with whole segments, so a result always follows its call. */
   mapRecords: (records: readonly ClaudeTranscriptRecord[]) => Promise<AgentTimelineItem[][]>;
+  /** Where the records are that may hold a prompt, in order. Absent when nobody lists them. */
+  findPromptRecords?: () => Promise<readonly ClaudeRecordSpan[]>;
   /** Records that belong at the end of this conversation but were written elsewhere. */
   trailingEntries?: readonly ClaudeHistoryEntry[];
 }
@@ -48,6 +51,8 @@ const MAX_READ_BYTES = 4 * 1024 * 1024;
 const TOOL_CALL_SEARCH_BYTES = 8 * 1024 * 1024;
 /** Rows converted at a time when everything is wanted, so that few raw records are held at once. */
 const WHOLE_READ_ROWS = 500;
+/** Prompt records converted at a time. A pasted picture can make one of them megabytes long. */
+const PROMPT_READ_BYTES = 8 * 1024 * 1024;
 
 type Block = Record<string, unknown>;
 
@@ -109,6 +114,7 @@ interface Segment {
 
 export class ClaudeTranscriptHistory implements AgentHistorySource {
   readonly endSeq: number;
+  readonly readPrompts: AgentHistorySource["readPrompts"];
   private readonly trailing: ClaudeTranscriptRecord[];
 
   constructor(private readonly options: ClaudeTranscriptHistoryOptions) {
@@ -118,6 +124,10 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
       entry,
     }));
     this.endSeq = options.size + this.trailing.length;
+    const { findPromptRecords } = options;
+    if (findPromptRecords) {
+      this.readPrompts = ({ endSeq }) => this.readPromptRecords(findPromptRecords, endSeq);
+    }
   }
 
   async readBackward(input: { endSeq: number; limit: number }): Promise<AgentHistoryPage> {
@@ -167,6 +177,30 @@ export class ClaudeTranscriptHistory implements AgentHistorySource {
         end = segment.end;
       }
       return this.toPage(mapped, firstSeq, end);
+    });
+  }
+
+  private async readPromptRecords(
+    findPromptRecords: () => Promise<readonly ClaudeRecordSpan[]>,
+    endSeq: number,
+  ): Promise<AgentHistoryPrompt[]> {
+    const spans = (await findPromptRecords()).filter(({ end }) => end <= endSeq);
+    return this.withFile(async (file) => {
+      const prompts: AgentHistoryPrompt[] = [];
+      let records: ClaudeTranscriptRecord[] = [];
+      let bytes = 0;
+      for (const [index, { start, end }] of spans.entries()) {
+        const line = Buffer.allocUnsafe(end - start);
+        const { bytesRead } = await file.read(line, 0, line.length, start);
+        const entry = parseHistoryLine(line.subarray(0, bytesRead));
+        if (entry) records.push({ start, end, entry });
+        bytes += bytesRead;
+        if (bytes < PROMPT_READ_BYTES && index < spans.length - 1) continue;
+        for (const mapped of await this.map(records)) prompts.push(...promptsOf(mapped));
+        records = [];
+        bytes = 0;
+      }
+      return prompts;
     });
   }
 
@@ -407,6 +441,21 @@ function rowEnd(record: ClaudeRecordSpan, items: readonly unknown[], index: numb
 
 function timestampOf(record: ClaudeTranscriptRecord): string | undefined {
   return normalizeProviderReplayTimestamp(record.entry.timestamp) ?? undefined;
+}
+
+function promptsOf({ record, items }: MappedRecord): AgentHistoryPrompt[] {
+  const timestamp = timestampOf(record);
+  return items.flatMap((item, index) =>
+    item.type === "user_message"
+      ? [
+          {
+            seq: rowEnd(record, items, index),
+            text: item.text,
+            ...(timestamp ? { timestamp } : {}),
+          },
+        ]
+      : [],
+  );
 }
 
 function unansweredCalls(segment: Segment): Set<string> {

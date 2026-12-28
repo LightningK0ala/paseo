@@ -310,6 +310,48 @@ describe("a timeline that continues a saved conversation", () => {
     expect(page.rows).toHaveLength(40);
   });
 
+  it("shares a whole read between requests and limits how many run at once", async () => {
+    const store = new InMemoryAgentTimelineStore();
+    const running = new Set<() => void>();
+    let mostRunning = 0;
+    let reads = 0;
+    const agentIds = ["a", "b", "c", "d"];
+    for (const agentId of agentIds) {
+      const source = savedPrompts(300);
+      const slow: AgentHistorySource = {
+        ...source,
+        readBackward: async (input) => {
+          if (input.limit > 0) return source.readBackward(input);
+          reads += 1;
+          await new Promise<void>((finish) => {
+            running.add(finish);
+            mostRunning = Math.max(mostRunning, running.size);
+          });
+          return source.readBackward(input);
+        },
+      };
+      store.openSaved(agentId, await readLatestSavedPage(slow));
+    }
+
+    const requests = agentIds.flatMap((agentId) => [
+      store.read(agentId, { limit: 0 }),
+      store.read(agentId, { limit: 0 }),
+      store.listPrompts(agentId),
+    ]);
+    const results = Promise.all(requests);
+    while (reads < agentIds.length || running.size > 0) {
+      for (const finish of running) finish();
+      running.clear();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    for (const result of await results) {
+      expect("rows" in result ? result.rows : result.prompts).toHaveLength(300);
+    }
+    expect(reads).toBe(agentIds.length);
+    expect(mostRunning).toBe(2);
+  });
+
   it("answers from the new timeline when it was replaced during the read", async () => {
     const store = await openSaved(300);
     const cursor = { epoch: store.getEpoch("agent-1"), seq: 1_001 };

@@ -24,6 +24,13 @@ export interface AgentHistoryPage {
   reachedEnd: boolean;
 }
 
+export interface AgentHistoryPrompt {
+  /** The `seqEnd` of its row. */
+  seq: number;
+  text: string;
+  timestamp?: string;
+}
+
 export interface AgentHistorySource {
   /** The last number the saved rows use. Live rows are numbered after it. */
   readonly endSeq: number;
@@ -34,6 +41,11 @@ export interface AgentHistorySource {
   readBackward(input: { endSeq: number; limit: number }): Promise<AgentHistoryPage>;
   /** At least `limit` rows from `startSeq` on. The first rows may start before it. */
   readForward(input: { startSeq: number; limit: number }): Promise<AgentHistoryPage>;
+  /**
+   * The prompts whose rows end at or before `endSeq`. Clients list them whenever a chat opens. Leave it out when finding them means reading the conversation
+   * whole; the reader then does that itself, and limits how much of it happens at once.
+   */
+  readPrompts?(input: { endSeq: number }): Promise<AgentHistoryPrompt[]>;
 }
 
 export interface AgentHistory {

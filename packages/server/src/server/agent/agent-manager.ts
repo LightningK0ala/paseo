@@ -69,6 +69,7 @@ import type {
   AgentTimelineRow,
   AgentTimelineStore,
 } from "./agent-timeline-store-types.js";
+import { buildTimelinePromptIndex, type TimelinePromptIndex } from "./timeline-prompt-index.js";
 import {
   AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
   AgentStreamCoalescer,
@@ -1258,6 +1259,14 @@ export class AgentManager {
   ): Promise<AgentTimelineFetchResult> {
     this.requireAgent(id);
     return this.timelineStore.readWindow(id, options);
+  }
+
+  async listTimelinePrompts(id: string): Promise<TimelinePromptIndex> {
+    this.requireAgent(id);
+    if (this.durableTimelineStore) {
+      return buildTimelinePromptIndex(this.getTimelineEpoch(id), await this.getTimelineRows(id));
+    }
+    return this.timelineStore.listPrompts(id);
   }
 
   getTimelineEpoch(id: string): string {

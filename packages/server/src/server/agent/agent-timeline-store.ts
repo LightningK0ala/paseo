@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import pLimit from "p-limit";
 import {
   TimelineProjection,
   selectProjectedTimelinePage,
@@ -10,6 +11,11 @@ import type {
   AgentHistorySource,
 } from "./agent-history-source.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
+import {
+  buildTimelinePromptIndex,
+  type TimelinePromptIndex,
+  type TimelinePromptIndexEntry,
+} from "./timeline-prompt-index.js";
 import { limitAgentTimelineItemContent } from "./agent-timeline-content.js";
 import type {
   AgentTimelineCursor,
@@ -55,7 +61,45 @@ interface SavedRows {
   source: AgentHistorySource;
   heldFrom: number;
   timestamp: string;
+  /** Everything that is not held, while somebody is reading it. */
+  wholeRead?: Promise<AgentHistoryPage>;
+  /** The prompts that are not held. They never change, so they are looked up once. */
+  prompts?: Promise<TimelinePromptIndexEntry[]>;
 }
+
+/**
+ * Reading a long conversation whole takes hundreds of megabytes, so only this many are read at
+ * once in the whole daemon. The others wait.
+ */
+const limitWholeReads = pLimit(2);
+
+/** Requests that come while the same conversation is being read share that read. */
+async function readWholeSaved(saved: SavedRows): Promise<AgentHistoryPage> {
+  saved.wholeRead ??= limitWholeReads(() =>
+    saved.source.readBackward({ endSeq: saved.heldFrom - 1, limit: 0 }),
+  );
+  const read = saved.wholeRead;
+  try {
+    return await read;
+  } finally {
+    if (saved.wholeRead === read) delete saved.wholeRead;
+  }
+}
+
+async function readSavedPrompts(saved: SavedRows, epoch: string) {
+  const { source, heldFrom, timestamp } = saved;
+  const rows = source.readPrompts
+    ? (await source.readPrompts({ endSeq: heldFrom - 1 })).map(
+        ({ seq, text, timestamp: sentAt = timestamp }): AgentTimelineRow => ({
+          seq,
+          timestamp: sentAt,
+          item: { type: "user_message", text },
+        }),
+      )
+    : (await readWholeSaved(saved)).rows.map((row) => savedRow(row, timestamp));
+  return buildTimelinePromptIndex(epoch, rows).prompts;
+}
+
 function cloneRow<T extends AgentTimelineRow>(row: T): T {
   return { ...row };
 }
@@ -136,7 +180,8 @@ async function readSavedAfter(
 ): Promise<ProjectedTimelineRow[] | null> {
   const startSeq = Math.max(1, cursorSeq + 1);
   if (startSeq >= saved.heldFrom) return null;
-  const page = await saved.source.readForward({ startSeq, limit });
+  const read = () => saved.source.readForward({ startSeq, limit });
+  const page = await (limit === 0 ? limitWholeReads(read) : read());
   const meetsHeld = page.reachedEnd || (page.rows.at(-1)?.seqEnd ?? 0) >= saved.heldFrom - 1;
   return joinSaved(state, saved, page.rows, meetsHeld);
 }
@@ -150,10 +195,15 @@ async function readSavedBefore(
   if (cursorSeq <= 1) return null;
   const held = state.projection.getRows().filter((row) => row.seqStart < cursorSeq).length;
   if (limit > 0 && held >= limit) return null;
-  const page = await saved.source.readBackward({
-    endSeq: Math.min(cursorSeq, saved.heldFrom) - 1,
-    limit: limit === 0 ? 0 : limit - held,
-  });
+  const endSeq = Math.min(cursorSeq, saved.heldFrom) - 1;
+  let page: AgentHistoryPage;
+  if (limit > 0) {
+    page = await saved.source.readBackward({ endSeq, limit: limit - held });
+  } else if (endSeq === saved.heldFrom - 1) {
+    page = await readWholeSaved(saved);
+  } else {
+    page = await limitWholeReads(() => saved.source.readBackward({ endSeq, limit: 0 }));
+  }
   return joinSaved(state, saved, page.rows, cursorSeq > saved.heldFrom);
 }
 
@@ -298,6 +348,25 @@ export class InMemoryAgentTimelineStore {
       if (!newer.reset) cursor = { ...cursor, seq: (newer.endSeq ?? promptSeq) + 1 };
     }
     return this.read(agentId, { direction: "before", cursor, limit });
+  }
+
+  /** Every prompt, without reading the rest of a saved conversation where its source allows. */
+  async listPrompts(agentId: string): Promise<TimelinePromptIndex> {
+    const state = this.requireState(agentId);
+    const { saved, epoch } = state;
+    let older: TimelinePromptIndexEntry[] = [];
+    if (saved && saved.heldFrom > 1) {
+      saved.prompts ??= readSavedPrompts(saved, epoch);
+      try {
+        older = await saved.prompts;
+      } catch (error) {
+        delete saved.prompts;
+        throw error;
+      }
+    }
+    if (this.requireState(agentId) !== state) return this.listPrompts(agentId);
+    const held = buildTimelinePromptIndex(epoch, state.projection.getRows());
+    return { epoch, prompts: [...older, ...held.prompts] };
   }
 
   /** The rows a request needs when the held ones cannot answer it, or null when they can. */

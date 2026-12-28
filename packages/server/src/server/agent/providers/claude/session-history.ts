@@ -33,6 +33,7 @@ import { ClaudeTaskState } from "./task-state.js";
 import {
   ClaudeTranscriptHistory,
   toolUseIds,
+  type ClaudeRecordSpan,
   type ClaudeTranscriptRecord,
 } from "./transcript-history.js";
 
@@ -71,6 +72,8 @@ interface ClaudeTranscriptFacts {
   workflows: ClaudeWorkflowLinkCollector;
   taskRecords: Array<{ start: number; entry: ClaudeHistoryEntry }>;
   notifications: Array<{ start: number; toolUseId: string }>;
+  /** Records that may be prompts. The converter decides. */
+  promptRecords: ClaudeRecordSpan[];
   /** Tools named in a notification that the parent never called, so a subagent must have. */
   foreignToolUseIds: Set<string>;
   anchors: Array<ClaudeRewindTurnAnchor & { notifiedToolUseId?: string }>;
@@ -151,6 +154,7 @@ class TranscriptFactsScan {
     workflows: new ClaudeWorkflowLinkCollector(),
     taskRecords: [],
     notifications: [],
+    promptRecords: [],
     foreignToolUseIds: new Set(),
     anchors: [],
     inlineEntriesByAgentId: new Map(),
@@ -161,12 +165,15 @@ class TranscriptFactsScan {
   private readonly anchoredPromptIds = new Set<string>();
   /** Dropped with the scan: a long conversation makes thousands of calls. */
   private readonly calledIds = new Set<string>();
+  /** A prompt sent while Claude worked is recorded when queued and again when read. */
+  private readonly queuedPrompts = new Map<ClaudeRecordSpan, unknown>();
+  private readonly promptIds = new Set<unknown>();
   /** Only the last reply before a prompt becomes an anchor, so the others are never parsed. */
   private lastReply: { line: Buffer } | { uuid: string } | null = null;
 
   constructor(private readonly isPrompt: ClaudeSessionHistoryOptions["isPrompt"]) {}
 
-  read(start: number, line: Buffer): void {
+  read({ start, end }: ClaudeRecordSpan, line: Buffer): void {
     if (isSkippedRecord(line)) return;
     const kind = classifyLine(line, this.watched);
     if (!kind) return;
@@ -195,6 +202,7 @@ class TranscriptFactsScan {
     const toolUseId = readTaskNotificationToolUseIdFromHistoryRecord(entry);
     if (toolUseId) this.facts.notifications.push({ start, toolUseId });
     this.trackAnchor(entry, toolUseId);
+    if (entry.type === "user") this.keepPromptRecord({ start, end }, entry);
   }
 
   finish(): ClaudeTranscriptFacts {
@@ -202,7 +210,16 @@ class TranscriptFactsScan {
     for (const { toolUseId } of this.facts.notifications) {
       if (!this.calledIds.has(toolUseId)) this.facts.foreignToolUseIds.add(toolUseId);
     }
+    this.facts.promptRecords = this.facts.promptRecords.filter(
+      (record) => !this.promptIds.has(this.queuedPrompts.get(record)),
+    );
     return this.facts;
+  }
+
+  private keepPromptRecord(record: ClaudeRecordSpan, entry: ClaudeHistoryEntry): void {
+    if (entry.isQueuedPrompt) this.queuedPrompts.set(record, entry.uuid);
+    else if (entry.uuid !== undefined) this.promptIds.add(entry.uuid);
+    this.facts.promptRecords.push(record);
   }
 
   private keepInlineEntry(entry: ClaudeHistoryEntry): void {
@@ -247,7 +264,7 @@ async function scanTranscriptFacts(
 ): Promise<ClaudeTranscriptFacts> {
   const scan = new TranscriptFactsScan(isPrompt);
   for await (const { start, line } of readTranscriptLines(transcriptPath, { end: size })) {
-    scan.read(start, line);
+    scan.read({ start, end: Math.min(start + line.length + 1, size) }, line);
   }
   return scan.finish();
 }
@@ -327,6 +344,7 @@ export class ClaudeSessionHistory<ToolCall = unknown> implements AgentHistory {
       transcriptPath: options.transcriptPath,
       size: options.size,
       mapRecords: (records) => this.mapConversation(records),
+      findPromptRecords: async () => (await this.facts()).promptRecords,
     });
   }
 

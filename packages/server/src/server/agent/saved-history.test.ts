@@ -11,6 +11,7 @@ import type { AgentTimelineFetchResult } from "./agent-timeline-store-types.js";
 import type { AgentTimelineItem } from "./agent-sdk-types.js";
 import { ClaudeAgentClient } from "./providers/claude/agent.js";
 import { claudeProjectDirSync } from "./providers/claude/project-dir.js";
+import { ClaudeTranscriptHistory } from "./providers/claude/transcript-history.js";
 
 /** A saved Claude chat, opened through the manager the way a client opens it. */
 
@@ -342,5 +343,23 @@ describe("paging a saved chat across records that belong together", () => {
         expect(reached).toBeGreaterThanOrEqual(row.seqStart);
       }
     }
+  });
+
+  test("lists the prompts without reading the conversation again", async () => {
+    const { rows } = await manager.readTimeline(agentId, { limit: 0 });
+    const readBackward = vi.spyOn(ClaudeTranscriptHistory.prototype, "readBackward");
+
+    const { prompts } = await manager.listTimelinePrompts(agentId);
+
+    expect(prompts.slice(0, 3).map(({ preview }) => preview)).toEqual([
+      "start",
+      "sent while working",
+      "carry on",
+    ]);
+    expect(prompts.map(({ seq }) => seq)).toEqual(
+      rows.filter(({ item }) => item.type === "user_message").map(({ seq }) => seq),
+    );
+    expect(readBackward).not.toHaveBeenCalled();
+    readBackward.mockRestore();
   });
 });

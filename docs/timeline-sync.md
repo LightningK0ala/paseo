@@ -16,8 +16,10 @@ storage each time they are asked for, so opening a chat costs the same however l
 numbers then come from the provider and are far apart: Claude's are byte positions in the
 transcript. Clients must treat a sequence number as a cursor and never as a count.
 `AgentManager.fetchTimeline` and `getTimeline` see only the rows in memory; use `readTimeline` or
-`getTimelineRows` for anything about the whole chat. Whole-chat reads (search, the prompt list,
-forking) take seconds on a chat of hundreds of megabytes, so nothing may do one on open.
+`getTimelineRows` for anything about the whole chat. Whole-chat reads (search, forking) take
+seconds and hundreds of megabytes on the largest chats, so nothing may do one on open. Those that
+overlap for one chat share a read, and two run at a time in the whole daemon. The prompt list is
+asked for on every open, so the source supplies it through `readPrompts`.
 
 A prompt jump is the exception to the cursor rule. Apps ask for `prompt.seq + limit / 2 + 1` with
 `mergeWindow`, which counts rows by their numbers. The daemon takes the prompt back out of that

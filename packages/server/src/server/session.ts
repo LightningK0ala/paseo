@@ -101,7 +101,6 @@ import {
 
 import { AgentManager, AgentRunCancellationError } from "./agent/agent-manager.js";
 import type { ReplySuggestionService } from "./agent/reply-suggestions.js";
-import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
   AgentManagerEvent,
@@ -7830,8 +7829,7 @@ export class Session {
         agentStorage: this.agentStorage,
         logger: this.sessionLogger,
       });
-      const rows = await this.agentManager.getTimelineRows(msg.agentId);
-      const index = buildTimelinePromptIndex(this.agentManager.getTimelineEpoch(msg.agentId), rows);
+      const index = await this.agentManager.listTimelinePrompts(msg.agentId);
       this.emitForSource(
         {
           type: "agent.timeline.list_prompts.response",
