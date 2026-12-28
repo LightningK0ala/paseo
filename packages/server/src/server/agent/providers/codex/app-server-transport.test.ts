@@ -8,6 +8,35 @@ import {
 import { CodexAppServerClient } from "./app-server-transport.js";
 
 describe("Codex app-server transport", () => {
+  test("decodes split UTF-8 and multiple frames from the same chunk", async () => {
+    const child = createCodexAppServerChildProcess();
+    const client = new CodexAppServerClient(child, createTestLogger());
+    const first = client.request("thread/read");
+    const second = client.request("model/list");
+    const bytes = Buffer.from('{"id":1,"result":"🪴"}\r\n{"id":2,"result":42}\n');
+    const split = bytes.indexOf("🪴") + 2;
+    child.stdout.write(bytes.subarray(0, split));
+    child.stdout.end(bytes.subarray(split));
+    await expect(first).resolves.toBe("🪴");
+    await expect(second).resolves.toBe(42);
+    await client.dispose();
+  });
+
+  test("rejects a runaway history response before its newline and isolates it from other clients", async () => {
+    const child = createCodexAppServerChildProcess();
+    const client = new CodexAppServerClient(child, createTestLogger());
+    const other = createCodexAppServerChildProcess();
+    const healthy = new CodexAppServerClient(other, createTestLogger());
+    const request = expect(client.request("thread/resume", {}, 2000)).rejects.toThrow("128 MiB");
+    const block = Buffer.alloc(1024 * 1024, 32);
+    for (let i = 0; i < 129; i++) child.stdout.write(block);
+    await request;
+    const ok = healthy.request("thread/read");
+    other.stdout.end('{"id":1,"result":"ready"}\n');
+    await expect(ok).resolves.toBe("ready");
+    await healthy.dispose();
+  });
+
   test("ignores non-JSON stdout lines without dropping pending requests", async () => {
     const child = createCodexAppServerChildProcess();
     const client = new CodexAppServerClient(child, createTestLogger());

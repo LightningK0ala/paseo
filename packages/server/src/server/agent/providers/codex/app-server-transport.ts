@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import readline from "node:readline";
+
 import type { Logger } from "pino";
 import { z } from "zod";
 
@@ -9,6 +9,9 @@ const DEFAULT_TIMEOUT_MS = 14 * 24 * 60 * 60 * 1000;
 const APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 2_000;
 const APP_SERVER_FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
 const STDERR_BUFFER_LIMIT = 8192;
+// One history response can contain every tool output from an entire session.
+// Leave room for UTF-8 decoding and the parsed object graph alongside the bytes.
+const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 
 interface JsonRpcRequest {
   id: number;
@@ -168,7 +171,8 @@ function readProviderTurnId(params: unknown): string | undefined {
 }
 
 export class CodexAppServerClient {
-  private readonly rl: readline.Interface;
+  private readonly fragments: Buffer[] = [];
+  private bufferedBytes = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly requestHandlers = new Map<string, RequestHandler>();
   private notificationHandler: NotificationHandler | null = null;
@@ -182,12 +186,8 @@ export class CodexAppServerClient {
     private readonly logger: Logger,
     private readonly getTraceContext: () => CodexAppServerTraceContext = () => ({}),
   ) {
-    this.rl = readline.createInterface({ input: child.stdout });
-    this.rl.on("line", (line) => {
-      void this.handleLine(line).catch((error) => {
-        this.logger.warn({ error, line }, "Failed to handle Codex app-server stdout line");
-      });
-    });
+    child.stdout.on("data", this.readChunk);
+    child.stdout.once("end", this.finishLine);
 
     child.stderr.on("data", (chunk) => {
       this.stderrBuffer += chunk.toString();
@@ -209,6 +209,49 @@ export class CodexAppServerClient {
       const error = new Error(`${message}\n${this.stderrBuffer}`.trim());
       this.handleUnexpectedTermination(error);
     });
+  }
+
+  private readonly readChunk = (chunk: Buffer): void => {
+    let start = 0;
+    while (start < chunk.length && !this.disposed) {
+      const newline = chunk.indexOf(10, start);
+      const end = newline === -1 ? chunk.length : newline;
+      this.bufferedBytes += end - start;
+      if (this.bufferedBytes > MAX_RESPONSE_BYTES) {
+        const error = new Error(
+          "Codex app-server response exceeded 128 MiB. The session is still on disk. Check large tool outputs before reopening it.",
+        );
+        this.handleUnexpectedTermination(error);
+        void this.dispose().catch((err) => {
+          this.logger.warn({ err }, "Failed to stop oversized Codex response");
+        });
+        return;
+      }
+      if (end > start) this.fragments.push(chunk.subarray(start, end));
+      if (newline === -1) return;
+      this.finishLine();
+      start = newline + 1;
+    }
+  };
+
+  private readonly finishLine = (): void => {
+    if (this.bufferedBytes === 0) return;
+    const bytes =
+      this.fragments.length === 1
+        ? this.fragments[0]
+        : Buffer.concat(this.fragments, this.bufferedBytes);
+    this.fragments.length = 0;
+    this.bufferedBytes = 0;
+    void this.handleLine(bytes.toString("utf8")).catch((error) => {
+      this.logger.warn({ error }, "Failed to handle Codex app-server stdout line");
+    });
+  };
+
+  private stopReading(): void {
+    this.child.stdout.off("data", this.readChunk);
+    this.child.stdout.off("end", this.finishLine);
+    this.fragments.length = 0;
+    this.bufferedBytes = 0;
   }
 
   setUnexpectedTerminationHandler(handler: UnexpectedTerminationHandler): void {
@@ -259,7 +302,7 @@ export class CodexAppServerClient {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.unexpectedTerminationHandler = null;
-    this.rl.close();
+    this.stopReading();
     this.rejectPending(new Error("Codex app-server client is closed"));
     try {
       this.child.stdin.end();
@@ -286,7 +329,7 @@ export class CodexAppServerClient {
       return;
     }
     this.disposed = true;
-    this.rl.close();
+    this.stopReading();
     this.rejectPending(error);
     const handler = this.unexpectedTerminationHandler;
     this.unexpectedTerminationHandler = null;
@@ -325,12 +368,15 @@ export class CodexAppServerClient {
     try {
       raw = JSON.parse(line);
     } catch (error) {
-      this.logger.warn({ error, line }, "Ignoring non-JSON Codex app-server stdout line");
+      this.logger.warn(
+        { error, bytes: Buffer.byteLength(line) },
+        "Ignoring non-JSON Codex app-server stdout line",
+      );
       return;
     }
 
     if (!isRecord(raw)) {
-      this.logger.warn({ line }, "Parsed JSON is not an object");
+      this.logger.warn({ bytes: Buffer.byteLength(line) }, "Parsed JSON is not an object");
       return;
     }
 
