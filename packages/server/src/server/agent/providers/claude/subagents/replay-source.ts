@@ -5,7 +5,7 @@ import { normalizeProviderReplayTimestamp } from "../../../provider-history-time
 import type { ProviderSubagentStatus } from "../../../provider-subagents/store.js";
 import { resolveObservedClaudeModelId } from "../models.js";
 import type { SubagentObservation } from "./observation.js";
-import { buildClaudeSubagentSubtitle, type ClaudeSubagentUsage } from "./presentation.js";
+import { buildClaudeSubagentSubtitle } from "./presentation.js";
 
 /**
  * Rebuilds subagent observations from a persisted session, producing the same vocabulary the
@@ -60,25 +60,6 @@ export interface ClaudeReplayEntry {
 }
 
 /**
- * Last-observed model and effort from a subagent's own assistant entries.
- *
- * Effort is replay-only: the SDK's live assistant message does not carry it, and it can be
- * silently downgraded for the selected model, so any live value would be a guess.
- */
-function readRuntime(entries: readonly ClaudeReplayEntry[]): { model?: string; effort?: string } {
-  const runtime: { model?: string; effort?: string } = {};
-  for (const entry of entries) {
-    if (entry.type !== "assistant") continue;
-    const effort = typeof entry.effort === "string" ? entry.effort.trim() : "";
-    if (effort) runtime.effort = effort;
-    const rawModel = (entry.message as { model?: unknown } | undefined)?.model;
-    const model = resolveObservedClaudeModelId(typeof rawModel === "string" ? rawModel : undefined);
-    if (model) runtime.model = model;
-  }
-  return runtime;
-}
-
-/**
  * Token counters as Claude Code stamps them onto an assistant entry. Undocumented internals, so
  * every field is optional and a wrong-typed field reads as absent rather than failing the entry.
  */
@@ -118,31 +99,49 @@ function readTotalTokens(raw: unknown): number | undefined {
 }
 
 /**
- * Token context of a subagent's run, recovered from its own transcript.
- *
- * Descriptors are in-memory and dropped when the agent closes, so without this a reopened agent
- * permanently loses its children's counters. The live path gets these numbers handed to it by
- * Claude Code; here they are re-derived to match those definitions:
- *
- * The last assistant entry's summed usage matches Claude Code's live `total_tokens` definition.
+ * What a subagent's own transcript says about its run, gathered one entry at a time so that the
+ * transcript itself is never held.
  */
-function readUsage(entries: readonly ClaudeReplayEntry[]): ClaudeSubagentUsage | null {
-  let totalTokens: number | undefined;
+interface ReplayTranscriptSummary {
+  firstTimestamp?: string;
+  lastTimestamp?: string;
+  /** Last-observed model. */
+  model?: string;
+  /**
+   * Last-observed effort. Replay-only: the SDK's live assistant message does not carry it, and it
+   * can be silently downgraded for the selected model, so any live value would be a guess.
+   */
+  effort?: string;
+  /**
+   * The last assistant entry's summed usage, which matches Claude Code's live `total_tokens`.
+   * Descriptors are in-memory and dropped when the agent closes, so without this a reopened agent
+   * permanently loses its children's counters.
+   */
+  totalTokens?: number;
+  /** A final `end_turn` is the child's own completion signal when the parent result is absent. */
+  endedTurn: boolean;
+}
 
-  for (const entry of entries) {
-    if (entry.type !== "assistant") continue;
-    const observed = readTotalTokens(entry.message?.usage);
-    if (observed !== undefined) totalTokens = observed;
-  }
-
-  return totalTokens === undefined ? null : { totalTokens };
+function summarizeAssistantEntry(entry: ClaudeReplayEntry, summary: ReplayTranscriptSummary): void {
+  const effort = typeof entry.effort === "string" ? entry.effort.trim() : "";
+  if (effort) summary.effort = effort;
+  const rawModel = entry.message?.model;
+  const model = resolveObservedClaudeModelId(typeof rawModel === "string" ? rawModel : undefined);
+  if (model) summary.model = model;
+  const totalTokens = readTotalTokens(entry.message?.usage);
+  if (totalTokens !== undefined) summary.totalTokens = totalTokens;
+  summary.endedTurn = entry.message?.stop_reason === "end_turn";
 }
 
 export interface ClaudeReplaySubagentInput {
   agentId: string;
   meta: ClaudeSubagentMeta | null;
-  entries: ClaudeReplayEntry[];
-  /** Task declarations made by this subagent, used to attach its direct children. */
+  /** Read once, and only when a parent Task admits this subagent. */
+  entries: Iterable<ClaudeReplayEntry> | AsyncIterable<ClaudeReplayEntry>;
+  /**
+   * Task declarations made by this subagent, used to attach its direct children. Read after
+   * `entries` is exhausted, so it may be filled while they are read.
+   */
   parentFacts?: ClaudeReplayParentFacts;
 }
 
@@ -211,18 +210,6 @@ function resolveParentLink(
   return null;
 }
 
-/** A final `end_turn` is the child's own completion signal when the parent result is absent. */
-function readChildTerminalStatus(
-  entries: readonly ClaudeReplayEntry[],
-): ProviderSubagentStatus | null {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    if (entry?.type !== "assistant") continue;
-    return entry.message?.stop_reason === "end_turn" ? "completed" : null;
-  }
-  return null;
-}
-
 /**
  * The parent's tool input is the same identity source the live path reads; meta.json contributes
  * provider details only after that declaration has admitted the child.
@@ -231,11 +218,11 @@ function declareSubagent(
   subagent: ClaudeReplaySubagentInput,
   link: ParentLink,
   toolCall: { title?: string; description?: string } | undefined,
+  firstTimestamp: string | undefined,
   parentSubagentId?: string,
 ): SubagentObservation {
   const title = toolCall?.title ?? subagent.meta?.agentType;
   const description = toolCall?.description ?? subagent.meta?.description;
-  const firstTimestamp = normalizeProviderReplayTimestamp(subagent.entries[0]?.timestamp);
   return {
     kind: "declared",
     id: link.id,
@@ -248,70 +235,71 @@ function declareSubagent(
 }
 
 function observeSubtitle(
-  subagent: ClaudeReplaySubagentInput,
+  summary: ReplayTranscriptSummary,
   link: ParentLink,
   title: string | undefined,
 ): SubagentObservation | null {
-  const runtime = readRuntime(subagent.entries);
-  const usage = readUsage(subagent.entries);
-  const hasDetails =
-    runtime.model !== undefined ||
-    runtime.effort !== undefined ||
-    (usage?.totalTokens !== undefined && usage.totalTokens > 0);
-  if (!hasDetails) return null;
+  const { model, effort, totalTokens, lastTimestamp } = summary;
+  if (model === undefined && effort === undefined && !totalTokens) return null;
   const subtitle = buildClaudeSubagentSubtitle({
     title,
-    ...runtime,
-    ...(usage ? { usage } : {}),
+    ...(model === undefined ? {} : { model }),
+    ...(effort === undefined ? {} : { effort }),
+    ...(totalTokens === undefined ? {} : { usage: { totalTokens } }),
   });
   if (!subtitle) return null;
-  const timestamp = normalizeProviderReplayTimestamp(subagent.entries.at(-1)?.timestamp);
   return {
     kind: "subtitle",
     id: link.id,
     subtitle,
-    ...(timestamp ? { timestamp } : {}),
+    ...(lastTimestamp ? { timestamp: lastTimestamp } : {}),
   };
 }
 
-function observeSubagent(
-  subagent: ClaudeReplaySubagentInput,
-  parent: ClaudeReplayParentFacts,
-  convertEntry: (entry: ClaudeReplayEntry) => AgentTimelineItem[],
-  parentSubagentId?: string,
-): SubagentObservation[] {
-  const link = resolveParentLink(subagent, parent);
-  if (!link) return [];
-  const toolCall = parent.toolCalls.get(link.toolCallId);
+async function observeSubagent(input: {
+  subagent: ClaudeReplaySubagentInput;
+  link: ParentLink;
+  parent: ClaudeReplayParentFacts;
+  convertEntry: (entry: ClaudeReplayEntry) => AgentTimelineItem[];
+  toolOwners: Map<string, string>;
+  parentSubagentId?: string;
+}): Promise<SubagentObservation[]> {
+  const { subagent, link } = input;
+  const toolCall = input.parent.toolCalls.get(link.toolCallId);
 
-  const observations: SubagentObservation[] = [
-    declareSubagent(subagent, link, toolCall, parentSubagentId),
-  ];
-  const subtitle = observeSubtitle(subagent, link, toolCall?.title ?? subagent.meta?.agentType);
-  if (subtitle) observations.push(subtitle);
-
-  for (const entry of subagent.entries) {
-    const timestamp = normalizeProviderReplayTimestamp(entry.timestamp);
-    for (const item of convertEntry(entry)) {
-      observations.push({
-        kind: "timeline",
-        id: link.id,
-        item,
-        ...(timestamp ? { timestamp } : {}),
-      });
+  const summary: ReplayTranscriptSummary = { endedTurn: false };
+  const timeline: SubagentObservation[] = [];
+  let isFirst = true;
+  for await (const entry of subagent.entries) {
+    const timestamp = normalizeProviderReplayTimestamp(entry.timestamp) ?? undefined;
+    if (isFirst) summary.firstTimestamp = timestamp;
+    isFirst = false;
+    summary.lastTimestamp = timestamp;
+    if (entry.type === "assistant") {
+      summarizeAssistantEntry(entry, summary);
+      recordReplayToolOwners(input.toolOwners, entry, link.id);
+    }
+    for (const item of input.convertEntry(entry)) {
+      timeline.push({ kind: "timeline", id: link.id, item, ...(timestamp ? { timestamp } : {}) });
     }
   }
 
+  const observations = [
+    declareSubagent(subagent, link, toolCall, summary.firstTimestamp, input.parentSubagentId),
+  ];
+  const subtitle = observeSubtitle(summary, link, toolCall?.title ?? subagent.meta?.agentType);
+  if (subtitle) observations.push(subtitle);
+  for (const observation of timeline) observations.push(observation);
+
   // Prefer the parent's result because it carries failure. If that result is missing, the child's
   // final end_turn still proves completion. Any other shape remains running.
-  const terminalStatus = link.status ?? readChildTerminalStatus(subagent.entries);
+  const terminalStatus = link.status ?? (summary.endedTurn ? "completed" : null);
   if (terminalStatus) {
-    const lastTimestamp = normalizeProviderReplayTimestamp(subagent.entries.at(-1)?.timestamp);
     observations.push({
       kind: "status",
       id: link.id,
       status: terminalStatus,
-      ...(lastTimestamp ? { timestamp: lastTimestamp } : {}),
+      ...(summary.lastTimestamp ? { timestamp: summary.lastTimestamp } : {}),
     });
   }
 
@@ -320,24 +308,25 @@ function observeSubagent(
 
 function recordReplayToolOwners(
   owners: Map<string, string>,
-  entries: readonly ClaudeReplayEntry[],
+  entry: ClaudeReplayEntry,
   subagentId: string,
 ): void {
-  for (const entry of entries) {
-    if (entry.type !== "assistant" || !Array.isArray(entry.message?.content)) continue;
-    for (const block of entry.message.content) {
-      if (block?.type === "tool_use" && typeof block.id === "string") {
-        owners.set(block.id, subagentId);
-      }
+  if (!Array.isArray(entry.message?.content)) return;
+  for (const block of entry.message.content) {
+    if (block?.type === "tool_use" && typeof block.id === "string") {
+      owners.set(block.id, subagentId);
     }
   }
 }
 
-export function observeReplaySubagents(input: {
+export async function observeReplaySubagents(input: {
   subagents: readonly ClaudeReplaySubagentInput[];
   parent: ClaudeReplayParentFacts;
   convertEntry: (entry: ClaudeReplayEntry) => AgentTimelineItem[];
-}): { observations: SubagentObservation[]; toolOwners: ReadonlyMap<string, string> } {
+}): Promise<{
+  observations: SubagentObservation[];
+  toolOwners: ReadonlyMap<string, string>;
+}> {
   const observations: SubagentObservation[] = [];
   const toolOwners = new Map<string, string>();
   const unresolved = [...input.subagents].sort(
@@ -359,8 +348,15 @@ export function observeReplaySubagents(input: {
       const { ownerId, parent, link } = resolved;
 
       // Only proven descendants may own notifications; ambient sidecars cannot claim them.
-      recordReplayToolOwners(toolOwners, subagent.entries, link.id);
-      observations.push(...observeSubagent(subagent, parent, input.convertEntry, ownerId));
+      const observed = await observeSubagent({
+        subagent,
+        link,
+        parent,
+        convertEntry: input.convertEntry,
+        toolOwners,
+        parentSubagentId: ownerId,
+      });
+      for (const observation of observed) observations.push(observation);
       if (subagent.parentFacts) resolvedParents.set(link.id, subagent.parentFacts);
       unresolved.splice(index, 1);
       madeProgress = true;

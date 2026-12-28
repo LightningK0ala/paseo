@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ProviderSubagentStore } from "../../../provider-subagents/store.js";
 import { foldSubagentObservations } from "./observation.js";
 import {
+  ClaudeWorkflowLinkCollector,
   observeReplayWorkflows,
   parseClaudeWorkflowRun,
   type ClaudeWorkflowParentEntry,
@@ -11,10 +12,10 @@ import {
 const TOOL_CALL_ID = "toolu_01XskpjeASyuFyXC5qsLHYps";
 const RUN_ID = "wf_4a0af4f7-f56";
 
-function parentEntries(
+function parentLinks(
   resultContent: unknown = `Workflow launched in background.\nRun ID: ${RUN_ID}`,
-): ClaudeWorkflowParentEntry[] {
-  return [
+): ClaudeWorkflowLinkCollector {
+  const entries: ClaudeWorkflowParentEntry[] = [
     {
       message: {
         content: [{ type: "tool_use", id: TOOL_CALL_ID, name: "Workflow", input: {} }],
@@ -32,10 +33,13 @@ function parentEntries(
       },
     },
   ];
+  const links = new ClaudeWorkflowLinkCollector();
+  for (const entry of entries) links.observe(entry);
+  return links;
 }
 
 describe("Claude workflow replay", () => {
-  it("parses the persisted run summary observed from Claude Code 2.1.220", () => {
+  it("parses the persisted run summary observed from Claude Code 2.1.220", async () => {
     expect(
       parseClaudeWorkflowRun(
         JSON.stringify({
@@ -62,8 +66,8 @@ describe("Claude workflow replay", () => {
     });
   });
 
-  it("rebuilds the same generic completed descriptor through the parent Workflow call", () => {
-    const observations = observeReplayWorkflows({
+  it("rebuilds the same generic completed descriptor through the parent Workflow call", async () => {
+    const observations = await observeReplayWorkflows({
       workflows: [
         {
           runId: RUN_ID,
@@ -74,7 +78,7 @@ describe("Claude workflow replay", () => {
           totalTokens: 20_417,
         },
       ],
-      parentEntries: parentEntries(),
+      links: parentLinks(),
     });
     const store = new ProviderSubagentStore();
     for (const event of foldSubagentObservations(observations)) {
@@ -91,10 +95,10 @@ describe("Claude workflow replay", () => {
     });
   });
 
-  it("rebuilds a workflow when Claude persists its result as structured text blocks", () => {
-    const observations = observeReplayWorkflows({
+  it("rebuilds a workflow when Claude persists its result as structured text blocks", async () => {
+    const observations = await observeReplayWorkflows({
       workflows: [{ runId: RUN_ID, summary: "Structured result workflow", status: "completed" }],
-      parentEntries: parentEntries([
+      links: parentLinks([
         {
           type: "text",
           text: `Workflow launched in background.\nRun ID: ${RUN_ID}`,
@@ -114,7 +118,7 @@ describe("Claude workflow replay", () => {
     });
   });
 
-  it("replays the workflow result without exposing its script or child prompt", () => {
+  it("replays the workflow result without exposing its script or child prompt", async () => {
     const workflow = parseClaudeWorkflowRun(
       JSON.stringify({
         runId: RUN_ID,
@@ -128,9 +132,9 @@ describe("Claude workflow replay", () => {
     expect(workflow).not.toBeNull();
     if (!workflow) throw new Error("expected workflow");
 
-    const observations = observeReplayWorkflows({
+    const observations = await observeReplayWorkflows({
       workflows: [workflow],
-      parentEntries: parentEntries(),
+      links: parentLinks(),
     });
 
     expect(observations).toContainEqual({
@@ -145,14 +149,14 @@ describe("Claude workflow replay", () => {
     expect(JSON.stringify(observations)).not.toContain("SECRET CHILD PROMPT");
   });
 
-  it("does not duplicate a result already present in the child transcript", () => {
+  it("does not duplicate a result already present in the child transcript", async () => {
     const report = "What Paseo is\nA local-first coding-agent environment.";
-    const observations = observeReplayWorkflows({
+    const observations = await observeReplayWorkflows({
       workflows: [
         { runId: RUN_ID, summary: "Inspect Paseo", status: "completed", result: { report } },
       ],
-      parentEntries: parentEntries(),
-      entriesByRunId: new Map([[RUN_ID, [{} as never]]]),
+      links: parentLinks(),
+      readEntries: (runId) => (runId === RUN_ID ? [{}] : []),
       convertEntry: () => [{ type: "assistant_message", text: report }],
     });
 
@@ -166,10 +170,10 @@ describe("Claude workflow replay", () => {
     ).toHaveLength(1);
   });
 
-  it("fails a nonterminal persisted run because its former runtime cannot update it", () => {
-    const observations = observeReplayWorkflows({
+  it("fails a nonterminal persisted run because its former runtime cannot update it", async () => {
+    const observations = await observeReplayWorkflows({
       workflows: [{ runId: RUN_ID, summary: "Interrupted workflow", status: "running" }],
-      parentEntries: parentEntries(),
+      links: parentLinks(),
     });
 
     expect(observations.at(-1)).toMatchObject({
@@ -179,11 +183,11 @@ describe("Claude workflow replay", () => {
     });
   });
 
-  it("drops a run that no parent Workflow tool call declared", () => {
+  it("drops a run that no parent Workflow tool call declared", async () => {
     expect(
-      observeReplayWorkflows({
+      await observeReplayWorkflows({
         workflows: [{ runId: RUN_ID, status: "completed" }],
-        parentEntries: [],
+        links: new ClaudeWorkflowLinkCollector(),
       }),
     ).toEqual([]);
   });

@@ -1,10 +1,14 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import pino from "pino";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { ClaudeAgentClient } from "./agent.js";
+import type { AgentStreamEvent } from "../../agent-sdk-types.js";
 import { claudeProjectDirSync } from "./project-dir.js";
 
 /**
@@ -28,7 +32,7 @@ describe("ClaudeAgentSession persisted history load", () => {
   let configDir: string;
   let records: LogRecord[];
 
-  async function resume(): Promise<void> {
+  async function resume(): Promise<AgentStreamEvent[]> {
     const client = new ClaudeAgentClient({
       logger: pino({ level: "info" }, { write: (line: string) => records.push(JSON.parse(line)) }),
       queryFactory: vi.fn(() => {
@@ -40,7 +44,16 @@ describe("ClaudeAgentSession persisted history load", () => {
       { provider: "claude", sessionId: SESSION_ID },
       { cwd },
     );
+    const events: AgentStreamEvent[] = [];
+    for await (const event of session.streamHistory()) events.push(event);
     await session.close();
+    return events;
+  }
+
+  function writeTranscript(file: string, entries: unknown[]): void {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "");
+    for (const entry of entries) appendFileSync(file, `${JSON.stringify(entry)}\n`);
   }
 
   function transcriptPath(): string {
@@ -115,4 +128,77 @@ describe("ClaudeAgentSession persisted history load", () => {
       );
     },
   );
+
+  test("loads transcripts that together are larger than the heap", async () => {
+    const subagentIds = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"];
+    const screenshot = "A".repeat(1024 * 1024);
+    writeTranscript(
+      transcriptPath(),
+      subagentIds.map((id) => ({
+        type: "assistant",
+        uuid: `call-${id}`,
+        message: {
+          content: [{ type: "tool_use", id: `toolu_${id}`, name: "Agent", input: { name: id } }],
+        },
+      })),
+    );
+    const subagentDir = path.join(path.dirname(transcriptPath()), SESSION_ID, "subagents");
+    for (const id of subagentIds) {
+      // toolUseResult repeats the tool_result's payload; history never shows it.
+      const toolResults = Array.from({ length: 32 }, (_, index) => ({
+        isSidechain: true,
+        agentId: id,
+        type: "user",
+        uuid: `${id}-${index}`,
+        message: { content: [{ type: "tool_result", tool_use_id: `${id}-${index}`, content: "" }] },
+        toolUseResult: { base64: screenshot },
+      }));
+      writeTranscript(path.join(subagentDir, `agent-${id}.jsonl`), toolResults);
+      writeFileSync(
+        path.join(subagentDir, `agent-${id}.meta.json`),
+        JSON.stringify({ toolUseId: `toolu_${id}` }),
+      );
+    }
+
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      "--max-old-space-size=200",
+      "--import",
+      "tsx",
+      fileURLToPath(new URL("./test-fixtures/load-history.ts", import.meta.url)),
+      SESSION_ID,
+      cwd,
+    ]);
+
+    // Per subagent: its card in the parent, its descriptor, and its 32 tool results.
+    expect(JSON.parse(stdout)).toEqual({ events: subagentIds.length * 34 });
+  }, 60_000);
+
+  test("does not replay recorded API requests as conversation", async () => {
+    const toolUse = { type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "ls" } };
+    writeTranscript(transcriptPath(), [
+      { type: "user", uuid: "user-1", message: { role: "user", content: "List the files" } },
+      {
+        type: "api-request-blob",
+        sessionId: SESSION_ID,
+        hash: "abc",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Listing." }, toolUse],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "assistant-1",
+        message: { role: "assistant", content: [{ type: "text", text: "Listing." }, toolUse] },
+      },
+    ]);
+
+    const events = await resume();
+
+    expect(events.map((event) => event.type === "timeline" && event.item.type)).toEqual([
+      "user_message",
+      "assistant_message",
+      "tool_call",
+    ]);
+  });
 });

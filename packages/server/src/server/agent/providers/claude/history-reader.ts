@@ -1,0 +1,264 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import {
+  parseClaudeSubagentMeta,
+  type ClaudeReplayParentFacts,
+  type ClaudeSubagentMeta,
+} from "./subagents/replay-source.js";
+import {
+  parseClaudeWorkflowRun,
+  type ClaudeWorkflowRun,
+} from "./subagents/workflow-replay-source.js";
+
+/**
+ * Reads persisted Claude transcripts without holding them.
+ *
+ * A long session's transcripts add up to more than the daemon's heap: base64 screenshots, each
+ * stored twice, and recorded API requests make most of it. So a transcript is read a chunk at a
+ * time, one record is alive at a time, and callers keep only what they derive from it.
+ */
+
+export interface ClaudeHistoryEntry {
+  type?: unknown;
+  subtype?: unknown;
+  isCompactSummary?: unknown;
+  isSidechain?: unknown;
+  agentId?: unknown;
+  timestamp?: unknown;
+  uuid?: unknown;
+  message?: { content?: unknown; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+const READ_CHUNK_BYTES = 1024 * 1024;
+const NEWLINE = 0x0a;
+
+/**
+ * Bulky bookkeeping records that carry no conversation. Claude Code writes `type` first in them,
+ * so they are recognized from the line's first bytes and never decoded. Any other record is
+ * parsed: an unknown type must reach the converter as it always has.
+ */
+const SKIPPED_RECORD_PREFIXES = [
+  "api-request-blob",
+  "api-request-shape",
+  "api-request",
+  "file-history-snapshot",
+].map((type) => Buffer.from(`{"type":"${type}"`));
+
+function isSkippedRecord(line: Buffer): boolean {
+  return SKIPPED_RECORD_PREFIXES.some(
+    (prefix) => line.length >= prefix.length && prefix.equals(line.subarray(0, prefix.length)),
+  );
+}
+
+function toRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseHistoryLine(line: Buffer): ClaudeHistoryEntry | null {
+  if (isSkippedRecord(line)) return null;
+  try {
+    const text = line.toString("utf8").trim();
+    return text ? toRecord(JSON.parse(text)) : null;
+  } catch {
+    // One corrupt row, or one too long for a string, must not lose the rest of the history.
+    return null;
+  }
+}
+
+/** Every record of a transcript, in file order. Reading a chunk yields to the event loop. */
+export async function* readClaudeHistoryEntries(
+  transcriptPath: string,
+): AsyncGenerator<ClaudeHistoryEntry> {
+  const file = await fs.promises.open(transcriptPath, "r");
+  try {
+    let partialLine: Buffer[] = [];
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      const { bytesRead } = await file.read(chunk, 0, READ_CHUNK_BYTES, null);
+      if (bytesRead === 0) break;
+
+      let start = 0;
+      for (;;) {
+        const end = chunk.subarray(0, bytesRead).indexOf(NEWLINE, start);
+        if (end === -1) break;
+        const rest = chunk.subarray(start, end);
+        const line = partialLine.length > 0 ? Buffer.concat([...partialLine, rest]) : rest;
+        partialLine = [];
+        start = end + 1;
+        const entry = parseHistoryLine(line);
+        if (entry) yield entry;
+      }
+      if (start < bytesRead) partialLine.push(chunk.subarray(start, bytesRead));
+    }
+    const entry = partialLine.length > 0 ? parseHistoryLine(Buffer.concat(partialLine)) : null;
+    if (entry) yield entry;
+  } finally {
+    await file.close();
+  }
+}
+
+export interface ClaudeSidechainEntry extends ClaudeHistoryEntry {
+  agentId: string;
+}
+
+export function isClaudeSidechainEntry(entry: ClaudeHistoryEntry): entry is ClaudeSidechainEntry {
+  return entry.isSidechain === true && typeof entry.agentId === "string";
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * Collects what a transcript knows about the Task calls made in it, record by record, in the
+ * shape the shared replay source consumes.
+ *
+ * Outcomes come straight off the tool_result blocks rather than from the agentId scrape, so a
+ * subagent linked through its meta sidecar still gets a status when the scrape missed it. The
+ * scrape is kept only as a fallback for sessions recorded before Claude Code wrote the sidecar.
+ */
+export class ClaudeParentFactsCollector implements ClaudeReplayParentFacts {
+  readonly toolCalls = new Map<string, { title?: string; description?: string }>();
+  readonly linksByAgentId = new Map<string, { toolCallId: string; failed: boolean }>();
+  readonly outcomesByToolCallId = new Map<string, { failed: boolean }>();
+
+  observe(entry: ClaudeHistoryEntry): void {
+    const content = toRecord(entry.message)?.content;
+    if (!Array.isArray(content)) return;
+    for (const value of content) {
+      const block = toRecord(value);
+      if (block?.type === "tool_use") this.observeToolUse(block);
+      else if (block?.type === "tool_result") this.observeToolResult(block);
+    }
+  }
+
+  private observeToolUse(block: Record<string, unknown>): void {
+    if ((block.name !== "Task" && block.name !== "Agent") || typeof block.id !== "string") return;
+    const input = toRecord(block.input);
+    const title = readNonEmptyString(input?.name) ?? readNonEmptyString(input?.subagent_type);
+    const description = readNonEmptyString(input?.description);
+    this.toolCalls.set(block.id, {
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+    });
+  }
+
+  private observeToolResult(block: Record<string, unknown>): void {
+    if (typeof block.tool_use_id !== "string") return;
+    const failed = block.is_error === true;
+    this.outcomesByToolCallId.set(block.tool_use_id, { failed });
+    // Base64 cannot contain the marker, and serializing screenshots to look for it is slow.
+    const content = Array.isArray(block.content)
+      ? block.content.filter((part) => toRecord(part)?.type !== "image")
+      : block.content;
+    const agentId = /agentId:\s*([\w-]+)/.exec(JSON.stringify(content) ?? "")?.[1];
+    if (agentId) this.linksByAgentId.set(agentId, { toolCallId: block.tool_use_id, failed });
+  }
+}
+
+export interface ClaudeSidechainFiles {
+  transcriptPathsByAgentId: Map<string, string[]>;
+  /** agentId -> sidecar metadata, when Claude Code wrote one next to the transcript. */
+  metaByAgentId: Map<string, ClaudeSubagentMeta>;
+  workflows: ClaudeWorkflowRun[];
+  workflowTranscriptPathsByRunId: Map<string, string[]>;
+}
+
+const CLAUDE_SUBAGENT_META_FILE = /^agent-(.+)\.meta\.json$/;
+
+/** The first sidechain record names the subagent; one transcript file holds one subagent. */
+async function readSidechainAgentId(transcriptPath: string): Promise<string | null> {
+  for await (const entry of readClaudeHistoryEntries(transcriptPath)) {
+    if (isClaudeSidechainEntry(entry)) return entry.agentId;
+  }
+  return null;
+}
+
+function readWorkflowRuns(workflowDirectory: string): ClaudeWorkflowRun[] {
+  if (!fs.existsSync(workflowDirectory)) return [];
+  const workflows: ClaudeWorkflowRun[] = [];
+  for (const entry of fs.readdirSync(workflowDirectory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    try {
+      const run = parseClaudeWorkflowRun(
+        fs.readFileSync(path.join(workflowDirectory, entry.name), "utf8"),
+      );
+      if (run) workflows.push(run);
+    } catch {
+      // A partial or unreadable run summary must not fail the rest of history ingestion.
+    }
+  }
+  return workflows;
+}
+
+function readSubagentMeta(metaPath: string): ClaudeSubagentMeta | null {
+  try {
+    return parseClaudeSubagentMeta(fs.readFileSync(metaPath, "utf8"));
+  } catch {
+    // Undocumented internals: a missing or unreadable sidecar must never fail ingestion.
+    return null;
+  }
+}
+
+/** Finds a session's subagent and workflow transcripts, without reading the transcripts. */
+export async function findClaudeSidechainFiles(historyPath: string): Promise<ClaudeSidechainFiles> {
+  const sessionDirectory = path.join(
+    path.dirname(historyPath),
+    path.basename(historyPath, ".jsonl"),
+  );
+  const sidechainDirectory = path.join(sessionDirectory, "subagents");
+  const files: ClaudeSidechainFiles = {
+    transcriptPathsByAgentId: new Map(),
+    metaByAgentId: new Map(),
+    workflows: readWorkflowRuns(path.join(sessionDirectory, "workflows")),
+    workflowTranscriptPathsByRunId: new Map(),
+  };
+  if (!fs.existsSync(sidechainDirectory)) return files;
+
+  const directories = [sidechainDirectory];
+  while (directories.length > 0) {
+    const directory = directories.pop();
+    if (!directory) continue;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const entryPath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(entryPath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (entry.name.endsWith(".jsonl")) {
+        const runId = readWorkflowRunId(sidechainDirectory, entryPath);
+        if (runId) {
+          appendTo(files.workflowTranscriptPathsByRunId, runId, entryPath);
+          continue;
+        }
+        const agentId = await readSidechainAgentId(entryPath);
+        if (agentId) appendTo(files.transcriptPathsByAgentId, agentId, entryPath);
+        continue;
+      }
+      // The sidecar carries the Task tool_use id, which is the same id the live stream keys on.
+      // Reading it is what lets replay and live agree instead of each deriving its own link.
+      const metaAgentId = CLAUDE_SUBAGENT_META_FILE.exec(entry.name)?.[1];
+      const meta = metaAgentId ? readSubagentMeta(entryPath) : null;
+      if (metaAgentId && meta) files.metaByAgentId.set(metaAgentId, meta);
+    }
+  }
+  return files;
+}
+
+function appendTo(map: Map<string, string[]>, key: string, value: string): void {
+  const values = map.get(key);
+  if (values) values.push(value);
+  else map.set(key, [value]);
+}
+
+function readWorkflowRunId(sidechainDirectory: string, entryPath: string): string | undefined {
+  const relativeParts = path.relative(sidechainDirectory, entryPath).split(path.sep);
+  return relativeParts[0] === "workflows" && relativeParts.length >= 3
+    ? relativeParts[1]
+    : undefined;
+}

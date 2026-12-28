@@ -66,7 +66,9 @@ const ClaudeSpeakToolDetailSchema = z
     } satisfies ToolCallDetail;
   });
 
-const ClaudeToolDetailPass2Schema = z.union([
+// Discriminated, not a plain union: history replay runs this for every tool call of a session, and
+// trying each branch in turn took half of a long session's load time.
+const ClaudeToolDetailPass2Schema = z.discriminatedUnion("name", [
   toolDetailBranchByName("Bash", ToolShellInputSchema, ToolShellOutputSchema, toShellToolDetail),
   toolDetailBranchByName("bash", ToolShellInputSchema, ToolShellOutputSchema, toShellToolDetail),
   toolDetailBranchByName("shell", ToolShellInputSchema, ToolShellOutputSchema, toShellToolDetail),

@@ -45,17 +45,17 @@ export function parseClaudeWorkflowRun(contents: string): ClaudeWorkflowRun | nu
  * provider runtime was recreated, so replay terminalizes it as failed instead of resurrecting a
  * row that can never receive another update.
  */
-export function observeReplayWorkflows(input: {
+export async function observeReplayWorkflows(input: {
   workflows: readonly ClaudeWorkflowRun[];
-  parentEntries: readonly ClaudeWorkflowParentEntry[];
-  entriesByRunId?: ReadonlyMap<string, readonly ClaudeReplayEntry[]>;
+  links: ClaudeWorkflowLinkCollector;
+  /** Read once per run, and only for a run the parent declared. */
+  readEntries?: (runId: string) => Iterable<ClaudeReplayEntry> | AsyncIterable<ClaudeReplayEntry>;
   convertEntry?: (entry: ClaudeReplayEntry) => AgentTimelineItem[];
-}): SubagentObservation[] {
-  const toolCallIdByRunId = readWorkflowLinks(input.parentEntries);
+}): Promise<SubagentObservation[]> {
   const observations: SubagentObservation[] = [];
 
   for (const workflow of input.workflows) {
-    const id = toolCallIdByRunId.get(workflow.runId);
+    const id = input.links.toolCallIdByRunId.get(workflow.runId);
     if (!id) continue;
     const description = readString(workflow.summary) ?? readString(workflow.workflowName);
     const startedAt = normalizeEpochTimestamp(workflow.startTime);
@@ -78,15 +78,14 @@ export function observeReplayWorkflows(input: {
       });
     }
 
-    observations.push(
-      ...observeWorkflowTimeline({
-        id,
-        result: workflow.result,
-        entries: input.entriesByRunId?.get(workflow.runId) ?? [],
-        convertEntry: input.convertEntry,
-        finishedAt,
-      }),
-    );
+    const timeline = await observeWorkflowTimeline({
+      id,
+      result: workflow.result,
+      entries: input.readEntries?.(workflow.runId) ?? [],
+      convertEntry: input.convertEntry,
+      finishedAt,
+    });
+    for (const observation of timeline) observations.push(observation);
 
     const subtitle = buildClaudeSubagentSubtitle({
       title: "Workflow",
@@ -114,20 +113,25 @@ export function observeReplayWorkflows(input: {
   return observations;
 }
 
-function observeWorkflowTimeline(input: {
+async function observeWorkflowTimeline(input: {
   id: string;
   result: unknown;
-  entries: readonly ClaudeReplayEntry[];
+  entries: Iterable<ClaudeReplayEntry> | AsyncIterable<ClaudeReplayEntry>;
   convertEntry?: (entry: ClaudeReplayEntry) => AgentTimelineItem[];
   finishedAt?: string;
-}): SubagentObservation[] {
+}): Promise<SubagentObservation[]> {
   const observations: SubagentObservation[] = [];
   const replayedAssistantText = new Set<string>();
-  const entries = [...input.entries].sort(compareReplayTimestamps);
-
-  for (const entry of entries) {
-    const timestamp = normalizeProviderReplayTimestamp(entry.timestamp);
+  // A run's agents each have their own transcript. Convert as they are read and interleave the
+  // results by time afterwards, so no transcript has to be held for the sort.
+  const converted: Array<{ timestamp?: string; items: AgentTimelineItem[] }> = [];
+  for await (const entry of input.entries) {
     const items = input.convertEntry?.(entry) ?? [];
+    const timestamp = normalizeProviderReplayTimestamp(entry.timestamp) ?? undefined;
+    if (items.length > 0) converted.push({ timestamp, items });
+  }
+
+  for (const { timestamp, items } of converted.sort(compareReplayTimestamps)) {
     for (const item of items) {
       if (item.type === "assistant_message") replayedAssistantText.add(item.text.trim());
       observations.push({
@@ -150,44 +154,34 @@ function observeWorkflowTimeline(input: {
   return observations;
 }
 
-function compareReplayTimestamps(a: ClaudeReplayEntry, b: ClaudeReplayEntry): number {
-  const aTimestamp = normalizeProviderReplayTimestamp(a.timestamp);
-  const bTimestamp = normalizeProviderReplayTimestamp(b.timestamp);
-  if (!aTimestamp && !bTimestamp) return 0;
-  if (!aTimestamp) return 1;
-  if (!bTimestamp) return -1;
-  return Date.parse(aTimestamp) - Date.parse(bTimestamp);
+function compareReplayTimestamps(a: { timestamp?: string }, b: { timestamp?: string }): number {
+  if (!a.timestamp && !b.timestamp) return 0;
+  if (!a.timestamp) return 1;
+  if (!b.timestamp) return -1;
+  return Date.parse(a.timestamp) - Date.parse(b.timestamp);
 }
 
-function readWorkflowLinks(entries: readonly ClaudeWorkflowParentEntry[]): Map<string, string> {
-  const workflowToolCallIds = new Set<string>();
-  const toolCallIdByRunId = new Map<string, string>();
+/** Links each run id to the parent's Workflow call, one parent entry at a time. */
+export class ClaudeWorkflowLinkCollector {
+  readonly toolCallIdByRunId = new Map<string, string>();
+  private readonly workflowToolCallIds = new Set<string>();
 
-  for (const entry of entries) {
+  observe(entry: ClaudeWorkflowParentEntry): void {
     const content = entry.message?.content;
-    if (!Array.isArray(content)) continue;
+    if (!Array.isArray(content)) return;
     for (const value of content) {
       const block = toRecord(value);
-      if (block?.type !== "tool_use" || block.name !== "Workflow") continue;
-      const id = readString(block.id);
-      if (id) workflowToolCallIds.add(id);
-    }
-  }
-
-  for (const entry of entries) {
-    const content = entry.message?.content;
-    if (!Array.isArray(content)) continue;
-    for (const value of content) {
-      const block = toRecord(value);
+      if (block?.type === "tool_use" && block.name === "Workflow") {
+        const id = readString(block.id);
+        if (id) this.workflowToolCallIds.add(id);
+      }
       if (block?.type !== "tool_result") continue;
       const toolCallId = readString(block.tool_use_id);
-      if (!toolCallId || !workflowToolCallIds.has(toolCallId)) continue;
+      if (!toolCallId || !this.workflowToolCallIds.has(toolCallId)) continue;
       const runId = readRunId(block.content);
-      if (runId) toolCallIdByRunId.set(runId, toolCallId);
+      if (runId) this.toolCallIdByRunId.set(runId, toolCallId);
     }
   }
-
-  return toolCallIdByRunId;
 }
 
 function readRunId(content: unknown): string | undefined {
