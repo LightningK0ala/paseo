@@ -3239,7 +3239,9 @@ class ClaudeAgentSession implements AgentSession {
       return this.query;
     }
 
-    if (this.queryRestartNeeded && this.query) {
+    // A new query meets every restart asked for so far, also when there was no query to retire.
+    this.queryRestartNeeded = false;
+    if (this.query) {
       const oldQuery = this.query;
       const oldInput = this.input;
       // Null out query/input BEFORE awaiting the old iterator's return so the
@@ -3247,7 +3249,6 @@ class ClaudeAgentSession implements AgentSession {
       this.query = null;
       this.input = null;
       this.queryPumpPromise = null;
-      this.queryRestartNeeded = false;
       // Ending the input retires the process on purpose. Detach first so its
       // exit is not reported as a crash.
       const retiredChild = this.childProcess;

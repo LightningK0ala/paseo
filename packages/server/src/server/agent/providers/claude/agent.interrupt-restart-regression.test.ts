@@ -1,7 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { ClaudeAgentClient } from "./agent.js";
+import { claudeProjectDirSync } from "./project-dir.js";
 import { streamSession } from "../test-utils/session-stream-adapter.js";
 import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
 
@@ -1081,4 +1085,51 @@ test("auto-completes an open autonomous turn when a foreground prompt starts", a
 
   subscribedEvents.close();
   await session.close();
+});
+
+test("the first prompt after rewinding a chat that was just reopened gets its answer", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "claude-rewind-first-prompt-"));
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(root, "config"));
+  const projectDir = claudeProjectDirSync(root, { configDir: path.join(root, "config") });
+  mkdirSync(projectDir, { recursive: true });
+  const saved = { type: "user", uuid: "user-1", message: { role: "user", content: "Start" } };
+  writeFileSync(path.join(projectDir, "reopened-session.jsonl"), `${JSON.stringify(saved)}\n`);
+  queryFactory.mockImplementation(
+    ({ prompt, options }: { prompt: AsyncIterable<unknown>; options: { sessionId: string } }) =>
+      createScriptedQuery({
+        prompt,
+        sessionId: options.sessionId,
+        handlePrompt: ({ query }) => {
+          query.emit({
+            type: "assistant",
+            session_id: options.sessionId,
+            message: { id: "reply", content: [{ type: "text", text: "Answered" }] },
+          });
+          query.emit(buildSuccessResult(options.sessionId));
+        },
+      }),
+  );
+  const client = new ClaudeAgentClient({
+    logger: createTestLogger(),
+    queryFactory,
+    resolveBinary: async () => "/test/claude/bin",
+  });
+
+  try {
+    const session = await client.resumeSession(
+      { provider: "claude", sessionId: "reopened-session" },
+      { cwd: root },
+    );
+    await session.revertConversation?.({ messageId: "user-1" });
+
+    const events = await collectUntilTerminal(streamSession(session, "Again"));
+    await session.close();
+
+    expect(events.at(-1)?.type).toBe("turn_completed");
+    expect(collectAssistantText(events)).toBe("Answered");
+    expect(queryFactory).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
